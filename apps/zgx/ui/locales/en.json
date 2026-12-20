@@ -1406,6 +1406,12 @@
           "label": "Scanlines",
           "description": "Adds a pronounced horizontal display-line texture."
         }
+      },
+      "smooth_typing": {
+        "label": "Smooth typing",
+        "description": "The caret glides to each new position as you type instead of jumping.",
+        "reduced": "Paused while Reduce motion is on.",
+        "terms": "caret cursor typing smooth animation glide motion"
       }
     },
     "notifications": {

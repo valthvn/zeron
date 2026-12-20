@@ -8,6 +8,7 @@ mod agents;
 mod appshots;
 mod auth;
 mod carried_settings;
+mod caret_motion;
 mod chat;
 mod cloud;
 mod dev;
@@ -820,6 +821,7 @@ fn serve_with(
     cx.ui.input.set_drag_threshold(6.);
     let platform = selection_platform(cx, &host);
     editor_menu::install(&host, cx.ui.downgrade(), platform.clone());
+    caret_motion::install(&host, cx.ui.downgrade());
     images::install(&host, platform.clone());
     pasted::install(&host, platform.clone());
     favicons::install(&host);

@@ -26,6 +26,7 @@ search.index(M.ID, ui.t("settings.appearance.title"), ui.t("settings.appearance.
 	{ key = "themes", title = ui.t("settings.appearance.theme.more"), terms = ui.t("settings.appearance.theme.terms") },
 	{ key = "accent", title = ui.t("settings.appearance.accent.label"), terms = ui.t("settings.appearance.accent.terms") },
 	{ key = "reduce_motion", title = ui.t("settings.appearance.reduce_motion.label"), section = ui.t("settings.appearance.motion"), terms = ui.t("settings.appearance.reduce_motion.terms") },
+	{ key = "smooth_typing", title = ui.t("settings.appearance.smooth_typing.label"), section = ui.t("settings.appearance.motion"), terms = ui.t("settings.appearance.smooth_typing.terms") },
 	{ key = "glass", title = ui.t("settings.appearance.glass.label"), terms = ui.t("settings.appearance.glass.terms") },
 	{ key = "interface_font", title = ui.t("settings.appearance.interface_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.interface_font.terms") },
 	{ key = "text_size", title = ui.t("settings.appearance.text_size.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.text_size.terms") },
@@ -372,6 +373,16 @@ function M.view(): Node
 						return ui.t("settings.appearance.reduce_motion.description"):get()
 					end,
 					control = ds.Switch { value = motion.reduce, label = ui.t("settings.appearance.reduce_motion.label") },
+				}),
+				row("smooth_typing", {
+					label = ui.t("settings.appearance.smooth_typing.label"),
+					description = function(): string
+						if motion.reduced() then
+							return ui.t("settings.appearance.smooth_typing.reduced"):get()
+						end
+						return ui.t("settings.appearance.smooth_typing.description"):get()
+					end,
+					control = ds.Switch { value = prefs.smooth_typing, label = ui.t("settings.appearance.smooth_typing.label") },
 				}),
 			},
 		},
