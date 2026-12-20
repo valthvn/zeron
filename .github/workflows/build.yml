@@ -1,0 +1,80 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      desktop:
+        description: "Compiler aussi l'app desktop zgx"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      LUAU_CXXFLAGS: -DNDEBUG
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dépendances système
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential pkg-config cmake clang rsync \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libxcb1-dev libx11-xcb-dev \
+            libfontconfig1-dev libfreetype-dev libasound2-dev \
+            libvulkan-dev libwebkit2gtk-4.1-dev libjson-glib-dev mold
+
+      - name: Toolchain Rust et linker rapide
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          if command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: zeron-build
+          workspaces: |
+            . -> target
+            apps/zgx -> target
+
+      - name: Compiler zeron et zeron-engine (release)
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          ZERON_ENGINE_VERSION="$version" cargo build --release --locked -p zeron --bins
+
+      - name: Compiler et packager l'app desktop zgx
+        if: github.event_name != 'workflow_dispatch' || inputs.desktop
+        run: |
+          version="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          ZGX_VERSION="$version" ZGX_ENGINE="$GITHUB_WORKSPACE/target/release/zeron-engine" \
+            scripts/package-linux.sh
+
+      - name: Publier les binaires zeron et zeron-engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeron-linux-x86_64
+          path: |
+            target/release/zeron
+            target/release/zeron-engine
+          if-no-files-found: error
+
+      - name: Publier le paquet desktop
+        if: github.event_name != 'workflow_dispatch' || inputs.desktop
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeron-desktop-linux-x86_64
+          path: target/package/*.tar.gz
+          if-no-files-found: error
