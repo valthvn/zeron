@@ -11,6 +11,7 @@ require("@app/screens/language")
 if ui.shared("window", "onboarding"):peek() == "main" then
 	require("@app/screens/plugins")
 	local shell = require("@app/screens/shell")
+	require("@app/screens/panel/browser_agent")
 	return shell()
 end
 

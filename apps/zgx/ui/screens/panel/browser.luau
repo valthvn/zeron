@@ -42,6 +42,7 @@ local marked = ui.state("panel_browser_marked", {} :: { [string]: boolean })
 local session_picks = ui.state("panel_browser_session_picks", {} :: { [string]: number })
 local focused_once = ui.state("panel_browser_focused", {} :: { [string]: boolean })
 local webs: { [string]: any } = {}
+local mounted = ui.state("panel_browser_mounted", {} :: { [string]: boolean })
 local nonces = ui.state("panel_browser_nonces", {} :: { [string]: number })
 local last_chips = ui.state("panel_browser_last_chip", {} :: { [string]: string })
 local FIND_FIELD, FIND_TALLY = 360, 96
@@ -203,6 +204,10 @@ function M.title(tab: Tab): string?
 	return api.host_of(tab.url)
 end
 
+function M.is_mounted(id: string): boolean
+	return mounted:peek()[id] == true
+end
+
 function M.close(tab: Tab)
 	local web = webs[tab.id] or api.web(`panel-browser-{tab.id}`)
 	webs[tab.id] = nil
@@ -313,6 +318,18 @@ local function page_for(id: string, profile: string): any
 	return web
 end
 
+function M.controller(id: string, profile: string?): any
+	local p = profile or data.profile()
+	if not p then
+		return nil
+	end
+	return page_for(id, p)
+end
+
+function M.peek_controller(id: string): any
+	return webs[id]
+end
+
 local function is_file_error(e: any): boolean
 	if type(e) ~= "string" then
 		return false
@@ -341,6 +358,9 @@ Page = ui.component(function(props: Props): Node
 	end
 	local t0 = tab()
 	local web = page_for(id, profile)
+	ui.on_mount(function()
+		mounted:set_key(id, true)
+	end)
 	local address = ui.use_state(if t0 and t0.url then t0.url else "")
 	local last_url: string = address:peek()
 	local problem = ui.use_state(nil :: string?)
@@ -515,6 +535,7 @@ Page = ui.component(function(props: Props): Node
 		end,
 	}
 	ui.on_cleanup(function()
+		mounted:set_key(id, nil)
 		if showing and showing.id == id then
 			showing = nil
 		end

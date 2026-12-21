@@ -2236,7 +2236,12 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
         .iter()
         .filter_map(|p| p["id"].as_str())
         .collect();
-    assert_eq!(ids, vec!["git", "github", "parallax-scenes"]);
+    let expected_ids: Vec<&str> = repo_builtins_snapshot()
+        .plugins
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(ids, expected_ids);
 
     // 2. Adding an unlisted folder or unlisted file causes packaged registration to FAIL.
     write_plugin(&builtins, "rogue", serde_json::json!({ "name": "Rogue", "permissions": ["ui.add"] }), None);
@@ -2332,7 +2337,7 @@ async fn plugins_set_builtin_enforces_packaged_verification_and_gates_dev_roots(
     .unwrap();
     assert_eq!(
         own_res.packaged.as_ref().map(|p| p.allowlist.len()),
-        Some(zeron_update::REQUIRED_BUILTIN_PLUGINS.len()),
+        Some(repo_builtins_snapshot().plugins.len()),
     );
     let own_install = super::BundledInstallSpec {
         resource_root: mac_own.join("Contents/Resources"),
@@ -2564,7 +2569,10 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
         .unwrap();
     assert_eq!(ok_list["roots"]["builtin"], true);
     assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        ok_list["plugins"].as_array().unwrap().len(),
+        repo_builtins_snapshot().plugins.len()
+    );
 
     // 1. Adding an unlisted file inside an existing built-in invalidates the packaged root on rescan.
     std::fs::write(builtins.join("git/unlisted.luau"), "return 'evil'").unwrap();
@@ -2586,7 +2594,10 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
     let recovered = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(recovered["roots"]["builtin"], true);
     assert_eq!(recovered["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(recovered["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        recovered["plugins"].as_array().unwrap().len(),
+        repo_builtins_snapshot().plugins.len()
+    );
 
     // 2. Editing an existing built-in file in place (same filename, same directory identity)
     //    fails SHA-256 verification on rescan AND signals builtin_integrity_failed.
@@ -2629,7 +2640,10 @@ async fn plugins_packaged_builtin_integrity_is_rechecked_on_every_rescan() {
     let restored = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(restored["roots"]["builtin"], true);
     assert_eq!(restored["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(restored["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        restored["plugins"].as_array().unwrap().len(),
+        repo_builtins_snapshot().plugins.len()
+    );
 
     // 3. Replacing `plugins-builtin` with a symlink to a moved copy invalidates it on rescan.
     #[cfg(unix)]
@@ -3500,7 +3514,7 @@ async fn plugins_transient_child_read_error_does_not_trigger_builtin_integrity_f
     );
     assert_eq!(
         during["plugins"].as_array().unwrap().len(),
-        3,
+        repo_builtins_snapshot().plugins.len(),
         "cached built-ins should stay preserved across transient child read errors: {during}"
     );
     assert_eq!(git_snapshot_during, git_snapshot_before);
@@ -3573,7 +3587,10 @@ async fn plugins_transient_macos_info_plist_read_error_preserves_cached_builtins
         during["roots"]["builtin_integrity_failed"], false,
         "transient Info.plist EACCES must NOT report builtin_integrity_failed: {during}"
     );
-    assert_eq!(during["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        during["plugins"].as_array().unwrap().len(),
+        repo_builtins_snapshot().plugins.len()
+    );
     assert_eq!(git_during["snapshot"].as_str(), Some(git_snapshot_before.as_str()));
     assert!(entry_exists_during);
 }
@@ -7775,7 +7792,10 @@ async fn plugins_forged_manifest_rejected_on_fresh_restart_against_embedded_dige
         .unwrap();
     assert_eq!(ok_list["roots"]["builtin"], true);
     assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
-    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        ok_list["plugins"].as_array().unwrap().len(),
+        repo_builtins_snapshot().plugins.len()
+    );
 
     // 2. Attacker substitutes `plugins-builtin/git/init.luau` AND rewrites
     //    `package-manifest.json` with internally consistent digests & matching

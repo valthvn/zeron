@@ -1,0 +1,255 @@
+{
+  "id": "browser",
+  "name": "Browser",
+  "version": "1.0.0",
+  "description": "Lets agents drive the built-in browser beside the chat: open pages, inspect the signed-in page, click, fill fields and wait for changes, in the same visible browser and profile the person uses.",
+  "icon": "icon.svg",
+  "entry": "init.luau",
+  "permissions": [
+    "tools",
+    "web"
+  ],
+  "tools": [
+    {
+      "name": "browser_open",
+      "description": "Open or reuse a browser tab in the current chat's right panel, optionally navigating to a URL or search. Use this before browser_act/browser_snapshot. If the site needs a login or 2FA, ask the person to finish it in the visible panel, then call browser_snapshot.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Optional http(s) URL, domain such as example.com, or search text."
+          },
+          "new_tab": {
+            "type": "boolean",
+            "description": "Open a new browser tab instead of reusing an existing one."
+          },
+          "tab_id": {
+            "type": "string",
+            "description": "Optional browser tab id from browser_status or a previous browser_open."
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Wait for the page to finish loading. Defaults to true."
+          }
+        }
+      }
+    },
+    {
+      "name": "browser_status",
+      "description": "List the browser tabs in the current chat's right panel and which one is active, visible, loading or errored.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "tab_id": {
+            "type": "string",
+            "description": "Optional browser tab id to describe in detail."
+          }
+        }
+      }
+    },
+    {
+      "name": "browser_navigate",
+      "description": "Navigate the visible built-in browser tab: load a URL or search, go back, go forward, reload or stop. Only http(s) pages are allowed.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "tab_id": {
+            "type": "string",
+            "description": "Optional browser tab id. Defaults to the chat's active browser tab."
+          },
+          "url": {
+            "type": "string",
+            "description": "A URL, domain or search text to load."
+          },
+          "back": {
+            "type": "boolean",
+            "description": "Go back one page."
+          },
+          "forward": {
+            "type": "boolean",
+            "description": "Go forward one page."
+          },
+          "reload": {
+            "type": "boolean",
+            "description": "Reload the current page."
+          },
+          "stop": {
+            "type": "boolean",
+            "description": "Stop loading the current page."
+          },
+          "wait": {
+            "type": "boolean",
+            "description": "Wait for the page to finish loading. Defaults to true."
+          }
+        }
+      }
+    },
+    {
+      "name": "browser_snapshot",
+      "description": "Read a compact snapshot of the visible browser page: page metadata, visible text and accessible nodes with stable refs (e1, e2, ...). Refs stay valid until the next snapshot or navigation. Password and secret field values are redacted.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "tab_id": {
+            "type": "string",
+            "description": "Optional browser tab id. Defaults to the chat's active browser tab."
+          },
+          "max_nodes": {
+            "type": "integer",
+            "description": "Maximum number of nodes to include. Defaults to 250, maximum 800."
+          },
+          "include_text": {
+            "type": "boolean",
+            "description": "Include a compact visible-text version of the page. Defaults to true."
+          },
+          "text_chars": {
+            "type": "integer",
+            "description": "Maximum visible text characters to include. Defaults to 6000, maximum 20000."
+          }
+        }
+      }
+    },
+    {
+      "name": "browser_act",
+      "description": "Act on the visible built-in browser page. Target an element by ref from the latest browser_snapshot, by CSS selector, or by visible text. Use fill to replace a field, type to append, click to press buttons/links, check/uncheck for toggles, select for native selects, press for keys, and scroll for the page. After actions that change the page, call browser_snapshot or browser_wait_for.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["click", "focus", "hover", "type", "fill", "clear", "select", "check", "uncheck", "press", "submit", "scroll"],
+            "description": "The DOM action to perform."
+          },
+          "tab_id": {
+            "type": "string",
+            "description": "Optional browser tab id. Defaults to the chat's active browser tab."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Element ref from the latest browser_snapshot, such as e7."
+          },
+          "selector": {
+            "type": "string",
+            "description": "CSS selector for the target element."
+          },
+          "text": {
+            "type": "string",
+            "description": "Visible text or accessible name used to find the target element."
+          },
+          "value": {
+            "type": "string",
+            "description": "Text to fill/type, or the option value to select."
+          },
+          "values": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Multiple option values to select in a native multi-select."
+          },
+          "label": {
+            "type": "string",
+            "description": "Visible option label to select in a native select."
+          },
+          "index": {
+            "type": "integer",
+            "description": "Zero-based option index to select in a native select."
+          },
+          "key": {
+            "type": "string",
+            "description": "Key for the press action, such as Enter, Escape, Tab or a single character."
+          },
+          "modifiers": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Modifiers for press: ctrl, shift, alt or meta."
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["up", "down", "top", "bottom", "left", "right"],
+            "description": "Scroll direction for the scroll action."
+          },
+          "amount": {
+            "type": "number",
+            "description": "Pixels to scroll for up/down/left/right. Defaults to 600."
+          },
+          "x": {
+            "type": "number",
+            "description": "Absolute horizontal page scroll position."
+          },
+          "y": {
+            "type": "number",
+            "description": "Absolute vertical page scroll position."
+          },
+          "delta_x": {
+            "type": "number",
+            "description": "Relative horizontal scroll amount."
+          },
+          "delta_y": {
+            "type": "number",
+            "description": "Relative vertical scroll amount."
+          }
+        },
+        "required": ["action"]
+      }
+    },
+    {
+      "name": "browser_evaluate",
+      "description": "Run synchronous JavaScript in the visible built-in browser page and return a JSON-serializable result. Promises are not awaited: use a synchronous expression or IIFE. Keep results small. Never use this to read passwords, tokens or other secret fields.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "tab_id": {
+            "type": "string",
+            "description": "Optional browser tab id. Defaults to the chat's active browser tab."
+          },
+          "script": {
+            "type": "string",
+            "description": "Synchronous JavaScript expression or IIFE returning JSON-serializable data."
+          }
+        },
+        "required": ["script"]
+      }
+    },
+    {
+      "name": "browser_wait_for",
+      "description": "Wait until a selector appears or disappears, visible text appears or disappears, the URL contains a value, or the document reaches a ready state. Polls the real visible page and returns when matched or when the timeout expires.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "tab_id": {
+            "type": "string",
+            "description": "Optional browser tab id. Defaults to the chat's active browser tab."
+          },
+          "selector": {
+            "type": "string",
+            "description": "CSS selector to wait for."
+          },
+          "text": {
+            "type": "string",
+            "description": "Visible page text to wait for."
+          },
+          "url": {
+            "type": "string",
+            "description": "Substring the current URL should contain."
+          },
+          "ready_state": {
+            "type": "string",
+            "description": "Document ready state to wait for: loading, interactive or complete."
+          },
+          "gone": {
+            "type": "boolean",
+            "description": "Wait for the selector, text or URL instead to disappear."
+          },
+          "case_sensitive": {
+            "type": "boolean",
+            "description": "Compare text and URL case-sensitively. Defaults to false."
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "Maximum wait in milliseconds. Defaults to 8000, maximum 24000."
+          }
+        }
+      }
+    }
+  ]
+}

@@ -118,10 +118,37 @@ local function web_note(what: string)
 	table.insert(web_said, what)
 	web_calls:set(table.concat(web_said, ","))
 end
+local agent_said: { string } = {}
+local agent_calls = ui.state("test_browser_agent_calls", "")
+local function agent_note(what: string)
+	table.insert(agent_said, what)
+	agent_calls:set(table.concat(agent_said, ","))
+end
+local web_options = ui.state("test_web_options", nil :: any)
+local browser_snapshot = ui.state("test_browser_snapshot", nil :: any)
+local browser_snapshot_args = ui.state("test_browser_snapshot_args", nil :: any)
+local browser_act_args = ui.state("test_browser_act_args", nil :: any)
+local browser_act_result = ui.state("test_browser_act_result", nil :: any)
+local browser_check_args = ui.state("test_browser_check_args", nil :: any)
+local browser_check_hits = ui.state("test_browser_check_hits", 0)
+local browser_eval_value = ui.state("test_browser_eval_value", nil :: any)
 local pages: { [string]: any } = {}
 local page_handlers: { [string]: any } = {}
 local web_nonce = ui.state("test_web_nonce", 0)
 local find_at = 1
+local function agent_args(js: string, marker: string): any
+	local at = string.find(js, marker, 1, true)
+	if not at then
+		return nil
+	end
+	local rest = string.sub(js, at + #marker)
+	local body = string.match(rest, "^(.*)%)%s*$")
+	if not body then
+		return nil
+	end
+	local ok, decoded = pcall(ui.json.decode, body)
+	return if ok then decoded else nil
+end
 local function fake_web(id: string): any
 	local fields: { [string]: any } = {
 		url = ui.state(`test_web_url_{id}`, ""),
@@ -142,9 +169,11 @@ local function fake_web(id: string): any
 		end,
 		back = function()
 			web_note("back")
+			fields.can_go_forward:set(true)
 		end,
 		forward = function()
 			web_note("forward")
+			fields.can_go_forward:set(false)
 		end,
 		reload = function()
 			web_note("reload")
@@ -183,7 +212,70 @@ local function fake_web(id: string): any
 			pages[id] = nil
 		end,
 		eval = function(_self: any, js: string, reply: ((value: any, err: string?) -> ())?)
-			if string.find(js, "__zeronFind", 1, true) then
+			if string.find(js, "__zeronBrowserAgent", 1, true) then
+				if string.find(js, "__zeronBrowserAgent.version", 1, true) then
+					agent_note("version")
+					if reply then
+						reply("1", nil)
+					end
+				elseif string.find(js, "__zeronBrowserAgent.snapshot(", 1, true) then
+					local args = agent_args(js, "__zeronBrowserAgent.snapshot(")
+					browser_snapshot_args:set(args)
+					agent_note(`snapshot:{tostring(args and args.max_nodes or "")}`)
+					local value = browser_snapshot:peek() or {
+						url = fields.url:get(),
+						title = fields.title:get(),
+						readyState = "complete",
+						nodes = {},
+						text = "",
+						truncated = false,
+					}
+					if reply then
+						reply(value, nil)
+					end
+				elseif string.find(js, "__zeronBrowserAgent.act(", 1, true) then
+					local args = agent_args(js, "__zeronBrowserAgent.act(")
+					browser_act_args:set(args)
+					agent_note(`act:{tostring(args and args.action or "")}`)
+					local value = browser_act_result:peek()
+					if value == nil then
+						value = { ok = true, action = if type(args) == "table" then args.action else "click" }
+					end
+					if reply then
+						reply(value, nil)
+					end
+				elseif string.find(js, "__zeronBrowserAgent.check(", 1, true) then
+					local args = agent_args(js, "__zeronBrowserAgent.check(")
+					browser_check_args:set(args)
+					agent_note("check")
+					local hits = browser_check_hits:peek()
+					local matched = hits == 0
+					if hits > 0 then
+						browser_check_hits:set(hits - 1)
+					end
+					if reply then
+						reply({
+							matched = matched,
+							checks = { { kind = "selector", ok = matched, value = tostring(args and args.selector or "") } },
+							url = fields.url:get(),
+							title = fields.title:get(),
+							readyState = "complete",
+							scroll = { x = 0, y = 0, maxX = 0, maxY = 0 },
+						}, nil)
+					end
+				elseif reply then
+					reply(nil, nil)
+				end
+			elseif string.find(js, "__fixture_eval__", 1, true) then
+				agent_note("evaluate")
+				if reply then
+					reply(browser_eval_value:peek(), nil)
+				end
+			elseif string.find(js, "document.readyState", 1, true) then
+				if reply then
+					reply({ href = fields.url:get(), ready = "complete" }, nil)
+				end
+			elseif string.find(js, "__zeronFind", 1, true) then
 				local q = string.match(js, "%.find%((%b\"\")") or string.match(js, "%.find%(('[^']*')")
 				local by = string.match(js, "%.step%((%-?%d+)%)")
 				web_note(if q then `find:{string.sub(q, 2, -2)}` elseif by then `step:{by}` else "find:clear")
@@ -218,7 +310,8 @@ local function fake_web(id: string): any
 		end,
 	})
 end
-bapi.web = function(id: string, _options: any?): any
+bapi.web = function(id: string, options: any?): any
+	web_options:set(options)
 	local w = pages[id]
 	if not w then
 		w = fake_web(id)
@@ -339,6 +432,7 @@ ui.command {
 }
 
 local Panel = require("@app/screens/panel")
+require("@app/screens/panel/browser_agent")
 local Workspace = require("@app/screens/files/workspace")
 
 local session = ui.state("test_panel_session", { id = "chat-1", cwd = "/proj" } :: any)

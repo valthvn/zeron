@@ -54,12 +54,13 @@ jobs:
             . -> target
             apps/zgx -> target
 
-      - name: Tests UI Voice
+      - name: Tests UI
         run: |
           bash scripts/ci/fetch-zgx-cli.sh
           cd apps/zgx
           ~/zgx-cli/bin/zgx test ui "voice"
           ~/zgx-cli/bin/zgx test ui "dictation"
+          ~/zgx-cli/bin/zgx test ui "browser agent"
 
       - name: Compiler zeron et zeron-engine (release)
         run: |

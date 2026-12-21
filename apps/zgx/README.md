@@ -146,7 +146,7 @@ ui/
     files/           the session page's files (Pane { project, session }):
                      workspace.luau, api.luau (src/files.rs's calls)
     panel/           the companion panel: terminal.luau, browser.luau, previews.luau,
-                     home.luau
+                     browser_agent.luau, home.luau
     plugins/         Settings → Plugins UI (never overridden by templates)
     templates/       Settings → Templates UI (never overridden by templates)
     themes/          Settings → Themes UI
@@ -154,7 +154,7 @@ ui/
                      Profile, Providers, Devices, Members, Cloud, Billing, Voice,
                      Appshots, Shortcuts, Archived, About & updates, …)
   assets/            art, icons (paths resolve from ui/)
-plugins-builtin/     built-in plugins shipped with the app (git, github, parallax-scenes)
+plugins-builtin/     built-in plugins shipped with the app (browser, git, github, parallax-scenes)
 plugins-dev/         example plugins and staging rig
 fonts/               Instrument Serif (Geist comes from apps/ios/Zeron/Fonts)
 ```
