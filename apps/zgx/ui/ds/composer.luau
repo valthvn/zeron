@@ -1892,6 +1892,9 @@ return ui.component(function(props: Props): Node
 				h = function(): number
 					return editor_height:get()
 				end,
+				on_resize = function()
+					caret.refresh()
+				end,
 				px = 0,
 				py = 0,
 				border = 0,
@@ -1984,6 +1987,10 @@ return ui.component(function(props: Props): Node
 						local el = field:peek()
 						if el then
 							el:blur()
+							-- `el:blur()` from this key handler does not deliver
+							-- `on_blur` to the same listener again, so hide the
+							-- smooth caret here.
+							caret.on_focus(false)
 							return true
 						end
 						return false

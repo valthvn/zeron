@@ -1,9 +1,10 @@
 -- Optional smooth caret for the composer (Settings → Appearance → Smooth typing).
 --
 -- zgx draws the editor's native caret. While smooth typing is on, the composer
--- makes that caret transparent and draws this overlay instead: it glides to
--- each new place in 80 ms and blinks on the native 500 ms phase once the caret
--- rests. Reduced motion keeps the native caret.
+-- draws this overlay in its place and makes the native caret transparent only
+-- while the overlay really shows: it glides to each new place in 80 ms and
+-- blinks on the native 500 ms phase once the caret rests. Reduced motion keeps
+-- the native caret.
 
 local motion = require("@self/motion")
 local prefs = require("@app/screens/settings/prefs")
@@ -58,20 +59,31 @@ local function fallback_box(props: Options): any
 	end
 	local text = props.value:peek()
 	local chars = if a > 0 then (utf8.len(text, 1, a) or 0) else 0
-	local total = utf8.len(text) or #text
-	local next_boxes = if chars < total then el:range_boxes(chars, chars + 1) else {}
-	local prev_boxes = if chars > 0 then el:range_boxes(chars - 1, chars) else {}
 	local bx: number?, by: number?, bh: number? = nil, nil, nil
-	if #next_boxes > 0 and string.sub(text, a + 1, a + 1) ~= "\n" then
-		local box = next_boxes[1]
+	-- Prefer the caret's own empty-range box when the editor lays one out;
+	-- otherwise use the edge of the neighbouring glyph (the previous one at
+	-- the end of a line), and finally the editor's own top-left.
+	local here = el:range_boxes(chars, chars)
+	if #here > 0 then
+		local box = here[1]
 		bx, by, bh = box.x, box.y, box.height
 	end
-	if bx == nil and #prev_boxes > 0 then
-		local box = prev_boxes[#prev_boxes]
-		bx, by, bh = box.x + box.width, box.y, box.height
+	if bx == nil then
+		local next_boxes = el:range_boxes(chars, chars + 1)
+		if #next_boxes > 0 and string.sub(text, a + 1, a + 1) ~= "\n" then
+			local box = next_boxes[1]
+			bx, by, bh = box.x, box.y, box.height
+		end
+		if bx == nil and chars > 0 then
+			local prev_boxes = el:range_boxes(chars - 1, chars)
+			if #prev_boxes > 0 then
+				local box = prev_boxes[#prev_boxes]
+				bx, by, bh = box.x + box.width, box.y, box.height
+			end
+		end
 	end
-	if bx == nil or by == nil or bh == nil then
-		return nil
+	if bx == nil then
+		bx, by, bh = el.x or 0, el.y or 0, math.max(1, el.height or 0)
 	end
 	return {
 		x = bx - (el.x or 0),
@@ -94,9 +106,13 @@ function M.use(props: Options): Caret
 	local pos_w = ui.use_state(DEFAULT_WIDTH)
 	local pos_h = ui.use_state(0)
 
-	local refresh_pending = false
-	local last_move = 0
-	local blink_pending = false
+	local alive = true
+	local syncing = false
+	local sync_again = false
+	local blink_stop: (() -> ())? = nil
+	local refresh_stop: (() -> ())? = nil
+	local last_anchor: number? = nil
+	local last_focus: number? = nil
 
 	local function window_active(): boolean
 		local active = ui.window and ui.window.active
@@ -105,110 +121,158 @@ function M.use(props: Options): Caret
 	local function shown(): boolean
 		return visible:peek() and focused:peek() and overlay_on:peek() and window_active()
 	end
-	local function hide()
-		if visible:peek() then
-			visible:set(false)
+	local function stop_blink()
+		if blink_stop then
+			blink_stop()
+			blink_stop = nil
 		end
-		blink_on:set(true)
+	end
+	local function stop_refresh_later()
+		if refresh_stop then
+			refresh_stop()
+			refresh_stop = nil
+		end
+	end
+	local function hide()
+		stop_blink()
+		if visible:peek() or not blink_on:peek() then
+			ui.batch(function()
+				visible:set(false)
+				blink_on:set(true)
+			end)
+		end
 	end
 	local function restart_blink()
+		stop_blink()
 		if not shown() then
-			return
-		end
-		blink_on:set(true)
-		last_move = ui.now()
-		if blink_pending then
-			return
-		end
-		blink_pending = true
-		local function step()
-			blink_pending = false
-			if not shown() then
-				return
+			if not blink_on:peek() then
+				blink_on:set(true)
 			end
-			local idle = ui.now() - last_move
-			if idle < BLINK_MS then
-				blink_pending = true
-				ui.after(BLINK_MS - idle, step)
+			return
+		end
+		if not blink_on:peek() then
+			blink_on:set(true)
+		end
+		local function step()
+			if not alive or not shown() then
+				blink_stop = nil
 				return
 			end
 			blink_on:set(not blink_on:peek())
-			blink_pending = true
-			ui.after(BLINK_MS, step)
+			blink_stop = ui.after(BLINK_MS, step)
 		end
-		ui.after(BLINK_MS, step)
+		blink_stop = ui.after(BLINK_MS, step)
 	end
 	local function sync()
-		refresh_pending = false
-		if not focused:peek() or not overlay_on:peek() or not window_active() then
-			hide()
+		if not alive then
 			return
 		end
-		local ok, box = pcall(ui.call_sync, "composer.caret_box")
-		local placed = pick_box(if ok then box else fallback_box(props))
-		if placed == nil then
-			hide()
+		if syncing then
+			sync_again = true
 			return
 		end
-		local was = visible:peek()
-		local moved = math.abs(pos_x:peek() - placed.x) > 0.01
-			or math.abs(pos_y:peek() - placed.y) > 0.01
-			or math.abs(pos_w:peek() - placed.width) > 0.01
-			or math.abs(pos_h:peek() - placed.height) > 0.01
-		if was and not moved then
-			return
-		end
-		if not was then
-			ui.batch(function()
-				pos_x:set(placed.x)
-				pos_y:set(placed.y)
-				pos_w:set(placed.width)
-				pos_h:set(placed.height)
-				blink_on:set(true)
-				visible:set(true)
-			end)
-			last_move = ui.now()
-			restart_blink()
-			return
-		end
-		ui.batch(function()
-			pos_x:set(placed.x)
-			pos_y:set(placed.y)
-			pos_w:set(placed.width)
-			pos_h:set(placed.height)
-		end)
-		restart_blink()
+		syncing = true
+		repeat
+			sync_again = false
+			if not focused:peek() or not overlay_on:peek() or not window_active() then
+				hide()
+			else
+				local ok, box = pcall(ui.call_sync, "composer.caret_box")
+				local placed = pick_box(if ok then box else fallback_box(props))
+				if placed == nil then
+					hide()
+				else
+					local was = visible:peek()
+					local moved = math.abs(pos_x:peek() - placed.x) > 0.01
+						or math.abs(pos_y:peek() - placed.y) > 0.01
+						or math.abs(pos_w:peek() - placed.width) > 0.01
+						or math.abs(pos_h:peek() - placed.height) > 0.01
+					if not was or moved then
+						ui.batch(function()
+							pos_x:set(placed.x)
+							pos_y:set(placed.y)
+							pos_w:set(placed.width)
+							pos_h:set(placed.height)
+							blink_on:set(true)
+							if not was then
+								visible:set(true)
+							end
+						end)
+						restart_blink()
+					end
+				end
+			end
+		until not sync_again
+		syncing = false
 	end
 	local function refresh()
-		if refresh_pending then
+		sync()
+	end
+	-- A read after the editor's own redraw and the frame's layout, for the
+	-- rare changes that keep the caret where it was (a replacement at the
+	-- same offset, a theme or font change).
+	local function refresh_later()
+		if not alive or refresh_stop then
 			return
 		end
-		refresh_pending = true
-		ui.after(0, sync)
+		refresh_stop = ui.after(0, function()
+			refresh_stop = nil
+			if alive then
+				sync()
+			end
+		end)
 	end
 
 	ui.effect(function()
 		local _ = overlay_on:get()
-		local _ = focused:get()
-		local _ = ui.theme.current:get()
-		local _ = props.value:get()
+		if ui.window and ui.window.active then
+			local _ = ui.window.active:get()
+		end
 		if props.width then
 			local _ = props.width:get()
 		end
 		if props.height then
 			local _ = props.height:get()
 		end
-		if ui.window and ui.window.active then
-			local _ = ui.window.active:get()
+		sync()
+	end)
+
+	ui.effect(function()
+		local _ = props.value:get()
+		if not focused:peek() then
+			return
 		end
-		refresh()
-		ui.on_cleanup(function()
-			refresh_pending = false
-		end)
+		-- Typing changes the selection, and the editor's on_caret callback
+		-- reads the new box synchronously once it redraws; only a text change
+		-- that kept the selection needs a read after the redraw.
+		local el = props.field:peek()
+		local a, b = nil, nil
+		if el ~= nil and el.mounted ~= false then
+			a, b = el:selection_bytes()
+		end
+		if a == nil or b == nil or a ~= last_anchor or b ~= last_focus then
+			return
+		end
+		refresh_later()
+	end)
+
+	ui.effect(function()
+		local _ = ui.theme.current:get()
+		refresh_later()
+	end)
+
+	ui.on_cleanup(function()
+		alive = false
+		syncing = false
+		stop_blink()
+		stop_refresh_later()
 	end)
 
 	local function native_color(): string
-		return if overlay_on:get() then "#00000000" else "$zeron.composer.caret"
+		return if overlay_on:get() and focused:get() and visible:get() then
+			"#00000000"
+		else
+			"$zeron.composer.caret"
 	end
 
 	local overlay = ui.show(visible, function(): Node
@@ -216,12 +280,18 @@ function M.use(props: Options): Caret
 		return ui.div {
 			id = "composer-caret",
 			absolute = true,
+			left = 0,
+			top = 0,
 			pointer_events = "none",
 			aria_hidden = true,
-			left = motion.tween(pos_x, glide),
-			top = motion.tween(pos_y, glide),
-			w = motion.tween(pos_w, glide),
-			h = motion.tween(pos_h, glide),
+			x = motion.tween(pos_x, glide),
+			y = motion.tween(pos_y, glide),
+			w = function(): number
+				return pos_w:get()
+			end,
+			h = function(): number
+				return pos_h:get()
+			end,
 			bg = "$zeron.composer.caret",
 			opacity = function(): number
 				return if blink_on:get() then 1 else 0
@@ -232,12 +302,18 @@ function M.use(props: Options): Caret
 	return {
 		native_color = native_color,
 		overlay = overlay,
-		on_caret = function(_anchor: number, _focus: number)
-			refresh()
+		on_caret = function(anchor: number, focus: number)
+			last_anchor, last_focus = anchor, focus
+			sync()
 		end,
 		on_focus = function(now: boolean)
 			if focused:peek() ~= now then
 				focused:set(now)
+			end
+			if now then
+				sync()
+			else
+				hide()
 			end
 		end,
 		refresh = refresh,
