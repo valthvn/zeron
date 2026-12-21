@@ -3,13 +3,17 @@
 
 return [==[
 (() => {
-  const VERSION = '1';
+  const VERSION = '2';
   const existing = window.__zeronBrowserAgent;
   if (existing && existing.version === VERSION) return VERSION;
 
   const refs = new Map();
   let seq = 0;
+  let generation = 0;
   const MAX_TEXT = 20000;
+  const DIAG_MAX = 100;
+  const CURSOR_IDLE_MS = 700;
+  const CURSOR_HUMAN_MS = 1800;
   const SECRET = /password|passwd|passcode|secret|token|api[-_]?key|csrf|nonce|signature|credential|one[-_]?time|(?:^|[^a-z])otp(?:[^a-z]|$)|cc[-_]?(?:num|number|cvc|cvv)/i;
   const SECRET_PARAM = /pass|secret|token|key|auth|session|csrf|sig|code|state|credential|jwt|ticket/i;
   const OPAQUE = /^(?:eyJ[\w-]+\.[\w-]+\.[\w-]*|[A-Za-z0-9+/_=-]{40,})$/;
@@ -34,6 +38,25 @@ return [==[
     return text.length > n ? text.slice(0, Math.max(0, n - 1)) + '…' : text;
   };
   const squash = (value) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  const isoNow = (ms) => new Date(ms == null ? Date.now() : ms).toISOString();
+  const parseColor = (value, fallback) => {
+    const text = String(value == null ? '' : value).trim();
+    let match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text);
+    if (match) {
+      let hex = match[1];
+      if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('');
+      return [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
+    }
+    match = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(text);
+    if (match) {
+      return [Number(match[1]), Number(match[2]), Number(match[3])].map((n) => Math.max(0, Math.min(255, n)));
+    }
+    return fallback;
+  };
+  const colorWithAlpha = (value, alpha) => {
+    const [r, g, b] = parseColor(value, [37, 99, 235]);
+    return `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${alpha})`;
+  };
   const viewOf = (el) => (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
   const docOf = (el) => (el && el.ownerDocument) || document;
   const esc = (value) => {
@@ -67,6 +90,117 @@ return [==[
       if (scrubParams(params)) url.hash = params.toString();
     }
     return clip(url.href, 500);
+  };
+
+  const consoleEntries = [];
+  const networkEntries = [];
+  const pushBounded = (list, entry) => {
+    list.push(entry);
+    if (list.length > DIAG_MAX) list.splice(0, list.length - DIAG_MAX);
+  };
+  const diagText = (value) => {
+    if (typeof value === 'string') return clip(value, 1000);
+    if (value instanceof Error) return clip(value.stack || value.message || String(value), 1000);
+    try {
+      const json = JSON.stringify(value);
+      return clip(json === undefined ? String(value) : json, 1000);
+    } catch {
+      return clip(String(value), 1000);
+    }
+  };
+  const pushConsole = (level, text, source) => {
+    const entry = { level: String(level), text: clip(squash(text), 1000), timestamp: isoNow() };
+    if (source) entry.source = clip(source, 300);
+    pushBounded(consoleEntries, entry);
+  };
+  const pushNetwork = (entry) => {
+    const record = {
+      url: scrubUrl(entry.url) || '',
+      method: clip(String(entry.method || 'GET').toUpperCase(), 12),
+      status: entry.status == null ? null : Number(entry.status),
+      failed: entry.failed === true,
+      error_text: entry.error_text ? clip(entry.error_text, 300) : null,
+      timestamp: entry.timestamp || isoNow(),
+    };
+    pushBounded(networkEntries, record);
+    return record;
+  };
+  const installDiagnostics = () => {
+    if (window.__zeronAgentDiagnostics) return;
+    try {
+      Object.defineProperty(window, '__zeronAgentDiagnostics', { value: true, configurable: true });
+    } catch {
+      window.__zeronAgentDiagnostics = true;
+    }
+    for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+      const original = console[level];
+      if (typeof original !== 'function') continue;
+      console[level] = function(...args) {
+        try {
+          pushConsole(level, args.map(diagText).join(' '));
+        } catch {}
+        return original.apply(this, args);
+      };
+    }
+    window.addEventListener('error', (event) => {
+      const where = event.filename ? `${event.filename}:${event.lineno || 0}:${event.colno || 0}` : undefined;
+      pushConsole('error', event.message || (event.error && (event.error.stack || event.error.message)) || 'Script error', where);
+    });
+    window.addEventListener('unhandledrejection', (event) => {
+      pushConsole('error', `Unhandled rejection: ${diagText(event.reason)}`);
+    });
+    if (typeof window.fetch === 'function') {
+      const originalFetch = window.fetch;
+      window.fetch = function(input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+        const method = (init && init.method) || (input && input.method) || 'GET';
+        const record = pushNetwork({ url, method, status: null, failed: false, timestamp: isoNow() });
+        return originalFetch.apply(this, arguments).then((response) => {
+          record.status = response.status;
+          return response;
+        }, (error) => {
+          record.failed = true;
+          record.error_text = error && error.message || String(error);
+          return Promise.reject(error);
+        });
+      };
+    }
+    const XHR = window.XMLHttpRequest;
+    if (XHR && XHR.prototype) {
+      const originalOpen = XHR.prototype.open;
+      const originalSend = XHR.prototype.send;
+      XHR.prototype.open = function(method, url) {
+        this.__zeronNetwork = { url: String(url), method: String(method || 'GET'), status: null, failed: false, timestamp: isoNow() };
+        return originalOpen.apply(this, arguments);
+      };
+      XHR.prototype.send = function() {
+        const record = this.__zeronNetwork ? pushNetwork(this.__zeronNetwork) : null;
+        if (record) this.__zeronNetwork = null;
+        if (record) {
+          this.addEventListener('loadend', () => {
+            try {
+              record.status = this.status || null;
+              record.failed = this.status === 0;
+            } catch {}
+          });
+        }
+        return originalSend.apply(this, arguments);
+      };
+    }
+  };
+  const resourceEntries = () => {
+    try {
+      if (!window.performance || typeof performance.getEntriesByType !== 'function') return [];
+      return performance.getEntriesByType('resource').slice(-60).map((entry) => ({
+        url: scrubUrl(entry.name) || '',
+        initiator_type: clip(entry.initiatorType || '', 40),
+        duration_ms: Math.round(entry.duration || 0),
+        transfer_size: entry.transferSize || 0,
+        timestamp: isoNow((performance.timeOrigin || 0) + (entry.startTime || 0)),
+      }));
+    } catch {
+      return [];
+    }
   };
   const unique = (doc, sel) => {
     try {
@@ -387,12 +521,194 @@ return [==[
     }
     return null;
   };
+
+  let cursorTheme = { primary: '#2563eb', background: '#ffffff' };
+  let cursorHost = null;
+  let cursorEl = null;
+  let cursorPingLayer = null;
+  let cursorVisible = false;
+  let cursorActive = false;
+  let cursorIdleTimer = null;
+  let humanActiveUntil = 0;
+  let cursorPoint = { x: 0, y: 0 };
+  let cursorObserversInstalled = false;
+
+  const cursorController = () => {
+    if (typeof performance !== 'undefined' && performance.now() < humanActiveUntil) return 'human';
+    return cursorVisible ? 'agent' : 'none';
+  };
+  const cursorOpacity = () => {
+    if (!cursorVisible) return 0;
+    if (cursorActive) return 1;
+    return cursorController() === 'human' ? 0.18 : 0.35;
+  };
+  const applyCursorOpacity = () => {
+    if (cursorEl) cursorEl.style.opacity = String(cursorOpacity());
+  };
+  const applyCursorTheme = () => {
+    if (!cursorHost) return;
+    cursorHost.style.setProperty('--zeron-cursor-primary', cursorTheme.primary);
+    cursorHost.style.setProperty('--zeron-cursor-bg', cursorTheme.background);
+    cursorHost.style.setProperty('--zeron-cursor-ping', colorWithAlpha(cursorTheme.primary, 0.26));
+  };
+  const bringCursorToFront = () => {
+    if (!cursorHost || !cursorHost.isConnected) return;
+    try {
+      if (typeof cursorHost.showPopover !== 'function') return;
+      if (cursorHost.matches(':popover-open')) cursorHost.hidePopover();
+      cursorHost.showPopover();
+    } catch {}
+  };
+  const raiseCursor = () => {
+    if (!cursorVisible) return;
+    bringCursorToFront();
+  };
+  const installCursor = () => {
+    if (cursorHost) return;
+    if (!document.documentElement) return;
+    const pageStyle = document.createElement('style');
+    pageStyle.setAttribute('data-zeron-agent-cursor-style', '');
+    pageStyle.textContent = '[data-zeron-agent-cursor-layer]::backdrop{display:none!important}';
+    document.documentElement.appendChild(pageStyle);
+    const host = document.createElement('div');
+    host.setAttribute('aria-hidden', 'true');
+    host.setAttribute('data-zeron-agent-cursor-layer', '');
+    host.popover = 'manual';
+    host.style.cssText =
+      'all:initial;display:block;position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;border:0;padding:0;margin:0;background:transparent;overflow:hidden;z-index:2147483647;';
+    let root = host;
+    try {
+      root = host.attachShadow ? host.attachShadow({ mode: 'closed' }) : host;
+    } catch {}
+    const style = document.createElement('style');
+    style.textContent =
+      '.cursor{position:absolute;left:0;top:0;width:20px;height:20px;pointer-events:none;opacity:0;transform:translate3d(-100px,-100px,0);transition:transform 150ms ease-out,opacity 150ms ease-out;filter:drop-shadow(0 1px 2px rgba(0,0,0,.22));will-change:transform,opacity}' +
+      '.cursor svg{display:block;width:20px;height:20px;transform:translate(-2px,-2px);overflow:visible}' +
+      '.ping{position:absolute;left:0;top:0;width:18px;height:18px;margin-left:-9px;margin-top:-9px;border-radius:999px;pointer-events:none;background:var(--zeron-cursor-ping);animation:zeron-agent-ping 720ms cubic-bezier(.16,1,.3,1) forwards}' +
+      '@keyframes zeron-agent-ping{0%{opacity:.9;transform:scale(.75)}45%,100%{opacity:0;transform:scale(2.1)}}' +
+      '@media (prefers-reduced-motion:reduce){.cursor{transition:none!important}.ping{display:none!important}}';
+    root.appendChild(style);
+    const layer = document.createElement('div');
+    layer.style.cssText = 'position:absolute;inset:0;pointer-events:none;';
+    const pingLayer = document.createElement('div');
+    pingLayer.style.cssText = 'position:absolute;inset:0;pointer-events:none;';
+    const cursor = document.createElement('div');
+    cursor.className = 'cursor';
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '20');
+    svg.setAttribute('height', '20');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', 'M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z');
+    path.setAttribute('fill', 'var(--zeron-cursor-bg, #ffffff)');
+    path.setAttribute('stroke', 'var(--zeron-cursor-primary, #2563eb)');
+    path.setAttribute('stroke-width', '2');
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(path);
+    cursor.appendChild(svg);
+    layer.appendChild(pingLayer);
+    layer.appendChild(cursor);
+    root.appendChild(layer);
+    cursorEl = cursor;
+    cursorPingLayer = pingLayer;
+    cursorHost = host;
+    applyCursorTheme();
+    document.documentElement.appendChild(host);
+    if (!cursorObserversInstalled) {
+      cursorObserversInstalled = true;
+      try {
+        const observer = new MutationObserver(() => raiseCursor());
+        observer.observe(document, { subtree: true, attributes: true, attributeFilter: ['open'] });
+      } catch {}
+      document.addEventListener('toggle', (event) => {
+        if (event.target === cursorHost) return;
+        if (event.newState === 'open') raiseCursor();
+      }, true);
+      document.addEventListener('fullscreenchange', raiseCursor);
+      const noteHuman = (event) => {
+        if (!event.isTrusted) return;
+        humanActiveUntil = performance.now() + CURSOR_HUMAN_MS;
+        if (!cursorActive) applyCursorOpacity();
+      };
+      for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel']) {
+        window.addEventListener(type, noteHuman, true);
+      }
+    }
+  };
+  const setCursorTheme = (theme) => {
+    if (theme && typeof theme === 'object') {
+      cursorTheme = {
+        primary: typeof theme.primary === 'string' && theme.primary ? theme.primary : cursorTheme.primary,
+        background: typeof theme.background === 'string' && theme.background ? theme.background : cursorTheme.background,
+      };
+      applyCursorTheme();
+    }
+    return cursorTheme;
+  };
+  const cursorClock = () => {
+    if (cursorIdleTimer != null) clearTimeout(cursorIdleTimer);
+    cursorIdleTimer = setTimeout(() => {
+      cursorIdleTimer = null;
+      cursorActive = false;
+      applyCursorOpacity();
+    }, CURSOR_IDLE_MS);
+  };
+  const moveCursorTo = (point) => {
+    installCursor();
+    if (!cursorEl) return null;
+    const wasVisible = cursorVisible;
+    const x = Math.round(Number(point && point.x) || 0);
+    const y = Math.round(Number(point && point.y) || 0);
+    cursorPoint = { x, y };
+    cursorVisible = true;
+    cursorActive = true;
+    humanActiveUntil = 0;
+    if (!wasVisible) {
+      cursorEl.style.transition = 'none';
+      cursorEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      void cursorEl.offsetWidth;
+      cursorEl.style.transition = '';
+    } else {
+      cursorEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    }
+    applyCursorOpacity();
+    if (cursorHost) {
+      try {
+        if (typeof cursorHost.showPopover === 'function' && !cursorHost.matches(':popover-open')) {
+          cursorHost.showPopover();
+        }
+      } catch {}
+    }
+    cursorClock();
+    return cursorPoint;
+  };
+  const clickCursorAt = (point) => {
+    const at = moveCursorTo(point);
+    if (!at || !cursorPingLayer) return at;
+    try {
+      const ping = document.createElement('span');
+      ping.className = 'ping';
+      ping.style.left = `${at.x}px`;
+      ping.style.top = `${at.y}px`;
+      cursorPingLayer.appendChild(ping);
+      const remove = () => ping.remove();
+      ping.addEventListener('animationend', remove, { once: true });
+      setTimeout(remove, 900);
+    } catch {}
+    return at;
+  };
+
   const meta = () => ({
     url: location.href,
     title: document.title,
     readyState: document.readyState,
+    loading: document.readyState !== 'complete',
     viewport: { w: Math.round(window.innerWidth), h: Math.round(window.innerHeight) },
     scroll: scrollState(),
+    controller: cursorController(),
+    cursor: { x: cursorPoint.x, y: cursorPoint.y, visible: cursorVisible, active: cursorActive },
   });
 
   const snapshot = (opts) => {
@@ -400,14 +716,17 @@ return [==[
     const maxNodes = Math.max(1, Math.min(800, Number(opts.max_nodes) || 250));
     const wantText = opts.include_text !== false;
     const textChars = Math.max(0, Math.min(MAX_TEXT, opts.text_chars == null ? 6000 : Number(opts.text_chars)));
+    generation += 1;
+    const gen = generation;
     refs.clear();
     seq = 0;
     const nodes = [];
+    const depths = [];
     let truncated = false;
     let visited = 0;
     const active = document.activeElement;
 
-    const consider = (el, offset, frameUrl) => {
+    const consider = (el, offset, frameUrl, depth) => {
       const tag = el.tagName;
       if (SKIP.has(tag)) return false;
       if (tag === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
@@ -421,7 +740,7 @@ return [==[
         truncated = true;
         return true;
       }
-      const ref = 'e' + (++seq);
+      const ref = 'z' + gen + '-e' + (++seq);
       refs.set(ref, el);
       const rec = {
         ref,
@@ -469,6 +788,7 @@ return [==[
         if (text && text !== rec.name) rec.text = text;
       }
       nodes.push(rec);
+      depths.push(depth);
       return true;
     };
 
@@ -493,7 +813,7 @@ return [==[
           return;
         }
         const frame = tag === 'IFRAME' ? scrubUrl(el.getAttribute('src')) : frameUrl;
-        consider(el, offset, frame);
+        consider(el, offset, frame, depth);
         if (nodes.length >= maxNodes) {
           truncated = true;
           return;
@@ -537,10 +857,52 @@ return [==[
       const checked = checkedOf(active);
       if (checked !== null) focused.checked = checked;
     }
+    const treeLines = [];
+    const stack = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const depth = depths[i] || 0;
+      while (stack.length && stack[stack.length - 1] >= depth) stack.pop();
+      const indent = '  '.repeat(Math.min(stack.length, 20));
+      let line = `${indent}- ${node.role || node.tag}`;
+      if (node.name) line += ` ${JSON.stringify(node.name)}`;
+      line += ` [ref=${node.ref}]`;
+      if (node.type) line += ` [type=${node.type}]`;
+      if (node.placeholder) line += ` [placeholder=${JSON.stringify(node.placeholder)}]`;
+      if (node.value !== undefined) line += ` [value=${JSON.stringify(node.value)}]`;
+      if (node.checked !== undefined) line += node.checked ? ' [checked]' : ' [unchecked]';
+      if (node.disabled) line += ' [disabled]';
+      if (node.required) line += ' [required]';
+      if (node.readonly) line += ' [readonly]';
+      if (node.focused) line += ' [focused]';
+      if (node.expanded !== undefined) line += ` [expanded=${node.expanded}]`;
+      if (node.pressed !== undefined) line += ` [pressed=${node.pressed}]`;
+      if (node.multiple) line += ' [multiple]';
+      if (node.href) line += ` [href=${JSON.stringify(node.href)}]`;
+      if (node.frame) line += ` [frame=${JSON.stringify(node.frame)}]`;
+      if (node.options && node.options.length) {
+        const options = node.options.slice(0, 12).map((item) => item.label || item.value).join(', ');
+        line += ` [options=${JSON.stringify(clip(options, 160))}]`;
+      }
+      line += ` [box=${node.rect.x},${node.rect.y},${node.rect.w},${node.rect.h}]`;
+      if (node.text) line += `: ${JSON.stringify(clip(node.text, 140))}`;
+      treeLines.push(line);
+      stack.push(depth);
+    }
+    let accessibilityTree = treeLines.join('\n');
+    if (accessibilityTree.length > 30000) {
+      accessibilityTree = clip(accessibilityTree, 30000);
+      truncated = true;
+    }
     const out = meta();
+    out.generation = gen;
     out.focused = focused;
     out.nodes = nodes;
+    out.accessibility_tree = accessibilityTree;
     out.text = wantText ? pageText(textChars) : null;
+    out.console_entries = [...consoleEntries];
+    out.network_entries = [...networkEntries];
+    out.resource_entries = resourceEntries();
     out.truncated = truncated;
     return out;
   };
@@ -573,12 +935,34 @@ return [==[
     }
     return best;
   };
-  const resolve = (opts, allowActive) => {
+  const optionsWithLocator = (opts) => {
     opts = opts || {};
+    const locator = opts.locator != null ? String(opts.locator).trim() : '';
+    if (!locator) return opts;
+    const next = Object.assign({}, opts);
+    if (/^aria-ref=/i.test(locator)) next.ref = locator.replace(/^aria-ref=/i, '');
+    else if (/^ref=/i.test(locator)) next.ref = locator.replace(/^ref=/i, '');
+    else if (/^text=/i.test(locator)) {
+      let text = locator.slice(5).trim();
+      if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+        text = text.slice(1, -1);
+      }
+      next.text = text;
+    } else if (/^css=/i.test(locator)) next.selector = locator.slice(4);
+    else next.selector = locator;
+    return next;
+  };
+  const hasElementTarget = (opts) => opts.ref != null || opts.selector != null || opts.text != null;
+  const centerOf = (el) => {
+    const rect = el.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  };
+  const resolve = (opts, allowActive) => {
+    opts = optionsWithLocator(opts);
     if (opts.ref != null && String(opts.ref) !== '') {
       const ref = String(opts.ref);
       const el = refs.get(ref);
-      if (!el) throw new Error('Unknown ref "' + ref + '". Take a fresh browser_snapshot, because refs reset on every snapshot and navigation.');
+      if (!el) throw new Error('Unknown or stale ref "' + ref + '". Take a fresh browser_snapshot, because refs reset on every snapshot and navigation.');
       if (!el.isConnected) throw new Error('Ref "' + ref + '" is no longer on the page. Take a fresh browser_snapshot.');
       return el;
     }
@@ -601,7 +985,7 @@ return [==[
       const active = document.activeElement;
       if (active && active !== document.body && active !== document.documentElement) return active;
     }
-    throw new Error('Provide ref, selector or text for the target element.');
+    throw new Error('Provide ref, locator, selector or text for the target element.');
   };
   const describeTarget = (el) => {
     const role = roleOf(el);
@@ -611,6 +995,131 @@ return [==[
       name: accessibleName(el, role),
       ref: refFor(el),
     };
+  };
+  const pointTarget = (opts, allowPoint) => {
+    opts = optionsWithLocator(opts);
+    if (opts.x != null || opts.y != null) {
+      if (!allowPoint) throw new Error('Coordinates are not accepted for this action.');
+      const x = Number(opts.x);
+      const y = Number(opts.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('x and y must both be numbers.');
+      let target = null;
+      try {
+        target = document.elementFromPoint(x, y) || document.body;
+      } catch {
+        target = document.body;
+      }
+      const desc = target && target !== document.body
+        ? describeTarget(target)
+        : { tag: 'point', x: Math.round(x), y: Math.round(y) };
+      return { point: { x, y }, target, desc, coordinate: true };
+    }
+    const target = resolve(opts, false);
+    scrollIntoView(target);
+    return { point: centerOf(target), target, desc: describeTarget(target), coordinate: false };
+  };
+  const BUTTONS = {
+    left: { button: 0, buttons: 1 },
+    middle: { button: 1, buttons: 4 },
+    right: { button: 2, buttons: 2 },
+  };
+  const clickSequence = (el, point, buttonName, count) => {
+    if (!el) return;
+    const info = BUTTONS[buttonName] || BUTTONS.left;
+    const at = { clientX: point.x, clientY: point.y };
+    el.dispatchEvent(makePointer(el, 'pointerover', at));
+    el.dispatchEvent(makeMouse(el, 'mouseover', at));
+    el.dispatchEvent(makeMouse(el, 'mouseenter', Object.assign({ bubbles: false }, at)));
+    el.dispatchEvent(makeMouse(el, 'mousemove', at));
+    for (let i = 1; i <= count; i++) {
+      const detail = Object.assign({ detail: i, button: info.button, buttons: info.buttons }, at);
+      el.dispatchEvent(makePointer(el, 'pointerdown', detail));
+      el.dispatchEvent(makeMouse(el, 'mousedown', detail));
+      el.dispatchEvent(makePointer(el, 'pointerup', Object.assign({}, detail, { buttons: 0 })));
+      el.dispatchEvent(makeMouse(el, 'mouseup', Object.assign({}, detail, { buttons: 0 })));
+      if (buttonName === 'left') {
+        if (i === 1 && typeof el.click === 'function') {
+          el.click();
+        } else {
+          el.dispatchEvent(makeMouse(el, 'click', Object.assign({}, detail, { detail: i })));
+        }
+      }
+    }
+    if (buttonName === 'left' && count >= 2) {
+      el.dispatchEvent(makeMouse(el, 'dblclick', Object.assign({}, at, { detail: 2, button: 0 })));
+    } else if (buttonName === 'right') {
+      el.dispatchEvent(makeMouse(el, 'contextmenu', Object.assign({}, at, { detail: 1, button: 2 })));
+    } else if (buttonName === 'middle') {
+      el.dispatchEvent(makeMouse(el, 'auxclick', Object.assign({}, at, { detail: 1, button: 1 })));
+    }
+  };
+  const resolveSpec = (spec) => {
+    if (spec == null || spec === '') throw new Error('Drag needs a source and a target.');
+    if (typeof spec === 'object' && spec.nodeType === 1) return spec;
+    const raw = String(spec).trim();
+    if (!raw) throw new Error('Drag needs a source and a target.');
+    if (refs.has(raw)) {
+      const el = refs.get(raw);
+      if (!el.isConnected) throw new Error('Ref "' + raw + '" is no longer on the page. Take a fresh browser_snapshot.');
+      return el;
+    }
+    if (/^aria-ref=/i.test(raw)) return resolve({ ref: raw.replace(/^aria-ref=/i, '') }, false);
+    if (/^ref=/i.test(raw)) return resolve({ ref: raw.replace(/^ref=/i, '') }, false);
+    if (/^text=/i.test(raw)) {
+      let text = raw.slice(5).trim();
+      if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+        text = text.slice(1, -1);
+      }
+      return resolve({ text }, false);
+    }
+    if (/^css=/i.test(raw)) return resolve({ selector: raw.slice(4) }, false);
+    try {
+      const found = document.querySelector(raw);
+      if (found) return found;
+    } catch {}
+    return resolve({ text: raw }, false);
+  };
+  const dragEvent = (el, type, dataTransfer, point) => {
+    const view = viewOf(el);
+    const init = { bubbles: true, cancelable: true, dataTransfer, clientX: point.x, clientY: point.y };
+    try {
+      const Ctor = view.DragEvent || view.MouseEvent || MouseEvent;
+      return new Ctor(type, init);
+    } catch {
+      return makeMouse(el, type, { clientX: point.x, clientY: point.y });
+    }
+  };
+  let activeDrag = null;
+  const startDrag = (source, target, point) => {
+    let dataTransfer = null;
+    try {
+      const view = viewOf(source);
+      if (view.DataTransfer) dataTransfer = new view.DataTransfer();
+    } catch {}
+    const at = { clientX: point.x, clientY: point.y };
+    source.dispatchEvent(makePointer(source, 'pointerdown', Object.assign({ buttons: 1 }, at)));
+    source.dispatchEvent(makeMouse(source, 'mousedown', Object.assign({ buttons: 1 }, at)));
+    source.dispatchEvent(dragEvent(source, 'dragstart', dataTransfer, point));
+    activeDrag = { source, target, dataTransfer };
+  };
+  const finishDrag = () => {
+    if (!activeDrag) throw new Error('No drag is in progress. Start the drag with phase "down" first.');
+    const { source, target, dataTransfer } = activeDrag;
+    const point = centerOf(target);
+    const at = { clientX: point.x, clientY: point.y };
+    for (let i = 0; i < 5; i++) {
+      target.dispatchEvent(makePointer(target, 'pointermove', at));
+      target.dispatchEvent(makeMouse(target, 'mousemove', at));
+    }
+    target.dispatchEvent(dragEvent(target, 'dragenter', dataTransfer, point));
+    for (let i = 0; i < 3; i++) {
+      target.dispatchEvent(dragEvent(target, 'dragover', dataTransfer, point));
+    }
+    target.dispatchEvent(dragEvent(target, 'drop', dataTransfer, point));
+    target.dispatchEvent(makePointer(target, 'pointerup', at));
+    target.dispatchEvent(makeMouse(target, 'mouseup', at));
+    source.dispatchEvent(dragEvent(source, 'dragend', dataTransfer, point));
+    activeDrag = null;
   };
 
   const writeValue = (el, value, action) => {
@@ -766,6 +1275,13 @@ return [==[
     const options = [...el.options];
     if (!options.length) throw new Error('This <select> has no options.');
     const multiple = !!el.multiple;
+    if (Array.isArray(opts.values) && opts.values.length === 0) {
+      for (const option of options) option.selected = false;
+      if (!multiple) el.selectedIndex = -1;
+      el.dispatchEvent(makeInput(el, 'input', 'insertReplacementText', ''));
+      fireChange(el);
+      return { values: [], labels: [] };
+    }
     let wanted = [];
     if (Array.isArray(opts.values)) wanted = opts.values.map((v) => String(v));
     else if (Array.isArray(opts.value)) wanted = opts.value.map((v) => String(v));
@@ -808,32 +1324,53 @@ return [==[
   };
 
   const act = (opts) => {
-    opts = opts || {};
+    opts = optionsWithLocator(opts || {});
     const action = String(opts.action || '').toLowerCase();
+    const phase = String(opts.phase || '').toLowerCase();
+    const moveOnly = phase === 'move';
     let target = null;
     let desc = null;
-    if (action === 'click') {
-      target = resolve(opts, false);
-      desc = describeTarget(target);
-      if (target.disabled || target.getAttribute('aria-disabled') === 'true') throw new Error('That element is disabled.');
-      const type = (target.getAttribute('type') || '').toLowerCase();
-      if (target.tagName === 'INPUT' && type === 'file') {
-        throw new Error('File inputs need the native file picker; ask the person to choose the file.');
+    if (action === 'click' || action === 'hover') {
+      const info = pointTarget(opts, true);
+      target = info.target;
+      desc = info.desc;
+      if (action === 'click' && !moveOnly && target) {
+        if (target.disabled || target.getAttribute('aria-disabled') === 'true') {
+          throw new Error('That element is disabled.');
+        }
+        const type = (target.getAttribute('type') || '').toLowerCase();
+        if (target.tagName === 'INPUT' && type === 'file') {
+          throw new Error('File inputs need the native file picker; ask the person to choose the file.');
+        }
       }
-      scrollIntoView(target);
-      const rect = target.getBoundingClientRect();
-      const at = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
-      target.dispatchEvent(makePointer(target, 'pointerover', at));
-      target.dispatchEvent(makeMouse(target, 'mouseover', at));
-      target.dispatchEvent(makeMouse(target, 'mouseenter', Object.assign({ bubbles: false }, at)));
-      target.dispatchEvent(makeMouse(target, 'mousemove', at));
-      target.dispatchEvent(makePointer(target, 'pointerdown', Object.assign({ buttons: 1 }, at)));
-      target.dispatchEvent(makeMouse(target, 'mousedown', Object.assign({ buttons: 1 }, at)));
-      target.dispatchEvent(makePointer(target, 'pointerup', at));
-      target.dispatchEvent(makeMouse(target, 'mouseup', at));
-      if (typeof target.click === 'function') target.click();
-      else target.dispatchEvent(makeMouse(target, 'click', at));
-      return Object.assign({ ok: true, action, target: desc }, meta());
+      if (moveOnly) {
+        const at = moveCursorTo(info.point);
+        return Object.assign({ ok: true, action, phase: 'move', target: desc, point: at }, meta());
+      }
+      if (action === 'hover') {
+        moveCursorTo(info.point);
+        target = target || document.body;
+        const at = { clientX: info.point.x, clientY: info.point.y };
+        target.dispatchEvent(makePointer(target, 'pointerover', at));
+        target.dispatchEvent(makeMouse(target, 'mouseover', at));
+        target.dispatchEvent(makeMouse(target, 'mouseenter', Object.assign({ bubbles: false }, at)));
+        target.dispatchEvent(makeMouse(target, 'mousemove', at));
+        return Object.assign({ ok: true, action, target: desc, point: info.point }, meta());
+      }
+      clickCursorAt(info.point);
+      const requestedButton = String(opts.button || '').toLowerCase();
+      const buttonName = ['left', 'right', 'middle'].includes(requestedButton) ? requestedButton : 'left';
+      const rawCount = opts.click_count != null ? opts.click_count : opts.clickCount;
+      const count = Math.max(1, Math.min(3, Math.floor(Number(rawCount) || 1)));
+      clickSequence(target || document.body, info.point, buttonName, count);
+      return Object.assign({
+        ok: true,
+        action,
+        button: buttonName,
+        click_count: count,
+        target: desc,
+        point: info.point,
+      }, meta());
     }
     if (action === 'focus') {
       target = resolve(opts, false);
@@ -842,24 +1379,15 @@ return [==[
       focusElement(target);
       return Object.assign({ ok: true, action, target: desc }, meta());
     }
-    if (action === 'hover') {
-      target = resolve(opts, false);
-      desc = describeTarget(target);
-      scrollIntoView(target);
-      const rect = target.getBoundingClientRect();
-      const at = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
-      target.dispatchEvent(makePointer(target, 'pointerover', at));
-      target.dispatchEvent(makeMouse(target, 'mouseover', at));
-      target.dispatchEvent(makeMouse(target, 'mouseenter', Object.assign({ bubbles: false }, at)));
-      target.dispatchEvent(makeMouse(target, 'mousemove', at));
-      return Object.assign({ ok: true, action, target: desc }, meta());
-    }
     if (action === 'type' || action === 'fill' || action === 'clear') {
       target = resolve(opts, true);
       desc = describeTarget(target);
       scrollIntoView(target);
       focusElement(target);
       const value = action === 'clear' ? '' : (opts.value == null ? '' : String(opts.value));
+      if (action === 'type' && opts.clear === true) {
+        writeValue(target, '', 'fill');
+      }
       const written = action === 'type' ? typeText(target, value)
         : action === 'fill' ? writeValue(target, value, 'fill')
         : writeValue(target, '', 'fill');
@@ -883,6 +1411,13 @@ return [==[
       const want = action === 'check';
       const now = checkedOf(target);
       if (now === null) throw new Error('That element is not a checkbox, radio or switch.');
+      scrollIntoView(target);
+      const point = centerOf(target);
+      if (moveOnly) {
+        const at = moveCursorTo(point);
+        return Object.assign({ ok: true, action, phase: 'move', target: desc, point: at }, meta());
+      }
+      clickCursorAt(point);
       if (now !== want) {
         if ('checked' in target && typeof target.checked === 'boolean') {
           if (!want && target.type === 'radio') {
@@ -897,13 +1432,65 @@ return [==[
       }
       return Object.assign({ ok: true, action, target: desc, checked: checkedOf(target) }, meta());
     }
+    if (action === 'drag') {
+      const source = resolveSpec(opts.source);
+      const destination = resolveSpec(opts.target);
+      scrollIntoView(source);
+      const sourcePoint = centerOf(source);
+      scrollIntoView(destination);
+      const destinationPoint = centerOf(destination);
+      const sourceDesc = describeTarget(source);
+      const targetDesc = describeTarget(destination);
+      if (moveOnly) {
+        const at = moveCursorTo(sourcePoint);
+        return Object.assign({
+          ok: true,
+          action,
+          phase: 'move',
+          source: sourceDesc,
+          target: targetDesc,
+          point: at,
+          end_point: destinationPoint,
+        }, meta());
+      }
+      if (phase === 'down') {
+        moveCursorTo(sourcePoint);
+        startDrag(source, destination, sourcePoint);
+        moveCursorTo(destinationPoint);
+        return Object.assign({
+          ok: true,
+          action,
+          phase: 'down',
+          source: sourceDesc,
+          target: targetDesc,
+          point: destinationPoint,
+        }, meta());
+      }
+      if (phase === 'up') {
+        moveCursorTo(destinationPoint);
+        finishDrag();
+        return Object.assign({
+          ok: true,
+          action,
+          phase: 'up',
+          source: sourceDesc,
+          target: targetDesc,
+          point: destinationPoint,
+        }, meta());
+      }
+      moveCursorTo(sourcePoint);
+      startDrag(source, destination, sourcePoint);
+      moveCursorTo(destinationPoint);
+      finishDrag();
+      return Object.assign({ ok: true, action, source: sourceDesc, target: targetDesc, point: destinationPoint }, meta());
+    }
     if (action === 'press') {
-      target = (opts.ref != null || opts.selector != null || opts.text != null)
+      target = hasElementTarget(opts)
         ? resolve(opts, false)
         : (document.activeElement || document.body);
       desc = target === document.body ? null : describeTarget(target);
       const key = String(opts.key || '');
-      if (!key) throw new Error('Press needs a key, such as Enter, Escape, Tab, Tab or a single character.');
+      if (!key) throw new Error('Press needs a key, such as Enter, Escape, Tab or a single character.');
       if (target !== document.body && target !== document.documentElement) focusElement(target);
       const mods = new Set(Array.isArray(opts.modifiers) ? opts.modifiers.map((m) => String(m).toLowerCase()) : []);
       const ctrlKey = mods.has('ctrl') || mods.has('control') || opts.ctrl === true;
@@ -944,7 +1531,7 @@ return [==[
     }
     if (action === 'scroll') {
       const controlled = opts.direction != null || opts.amount != null || opts.x != null || opts.y != null || opts.delta_x != null || opts.delta_y != null;
-      if (opts.ref != null || opts.selector != null || opts.text != null) {
+      if (hasElementTarget(opts)) {
         target = resolve(opts, false);
         desc = describeTarget(target);
       }
@@ -953,35 +1540,59 @@ return [==[
       if (!controlled) {
         if (!target) throw new Error('Scroll needs a target, a direction, or scroll coordinates.');
         scrollIntoView(target);
-      } else if (direction === 'top') {
-        window.scrollTo(0, 0);
+        return Object.assign({ ok: true, action, target: desc }, meta());
+      }
+      const hasDelta = opts.delta_x != null || opts.delta_y != null;
+      let dx = Number(opts.delta_x) || 0;
+      let dy = Number(opts.delta_y) || 0;
+      if (!hasDelta) {
+        if (direction === 'up') dy = -amount;
+        else if (direction === 'down') dy = amount;
+        else if (direction === 'left') dx = -amount;
+        else if (direction === 'right') dx = amount;
+      }
+      if (direction === 'top') {
+        if (target) target.scrollTop = 0;
+        else window.scrollTo(window.scrollX || 0, 0);
       } else if (direction === 'bottom') {
-        window.scrollTo(0, scrollState().maxY);
-      } else if (direction === 'up') {
-        window.scrollBy(0, -amount);
-      } else if (direction === 'down') {
-        window.scrollBy(0, amount);
-      } else if (direction === 'left') {
-        window.scrollBy(-amount, 0);
-      } else if (direction === 'right') {
-        window.scrollBy(amount, 0);
+        if (target) target.scrollTop = target.scrollHeight;
+        else window.scrollTo(window.scrollX || 0, scrollState().maxY);
       } else if (opts.x != null || opts.y != null) {
-        window.scrollTo(Number(opts.x) || 0, Number(opts.y) || 0);
-      } else if (opts.delta_x != null || opts.delta_y != null) {
-        window.scrollBy(Number(opts.delta_x) || 0, Number(opts.delta_y) || 0);
+        if (target) {
+          target.scrollLeft = Number(opts.x) || 0;
+          target.scrollTop = Number(opts.y) || 0;
+        } else {
+          window.scrollTo(Number(opts.x) || 0, Number(opts.y) || 0);
+        }
+      } else if (target) {
+        try {
+          target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+        } catch {
+          target.scrollLeft += dx;
+          target.scrollTop += dy;
+        }
+      } else if (dx !== 0 || dy !== 0) {
+        window.scrollBy(dx, dy);
       } else {
         window.scrollBy(0, amount);
       }
-      return Object.assign({ ok: true, action, target: desc }, meta());
+      const out = Object.assign({ ok: true, action, target: desc }, meta());
+      if (target) out.target_scroll = { x: Math.round(target.scrollLeft || 0), y: Math.round(target.scrollTop || 0) };
+      return out;
     }
-    throw new Error('Unknown action "' + action + '". Use click, focus, hover, type, fill, clear, select, check, uncheck, press, submit or scroll.');
+    throw new Error('Unknown action "' + action + '". Use click, focus, hover, type, fill, clear, select, check, uncheck, drag, press, submit or scroll.');
   };
 
   const check = (opts) => {
-    opts = opts || {};
+    opts = optionsWithLocator(opts || {});
     const gone = opts.gone === true;
     const caseSensitive = opts.case_sensitive === true;
     const tests = [];
+    if (opts.ref != null && String(opts.ref) !== '') {
+      const held = refs.get(String(opts.ref));
+      const found = !!(held && held.isConnected);
+      tests.push({ kind: 'ref', ok: gone ? !found : found, value: String(opts.ref) });
+    }
     if (opts.selector != null && String(opts.selector) !== '') {
       let found = false;
       try {
@@ -1015,10 +1626,11 @@ return [==[
       title: document.title,
       readyState: document.readyState,
       scroll: scrollState(),
+      controller: cursorController(),
     };
   };
 
-  const api = Object.freeze({ version: VERSION, meta, snapshot, act, check });
+  const api = Object.freeze({ version: VERSION, meta, snapshot, act, check, setTheme: setCursorTheme });
   try {
     Object.defineProperty(window, '__zeronBrowserAgent', {
       value: api,
@@ -1029,6 +1641,7 @@ return [==[
   } catch {
     window.__zeronBrowserAgent = api;
   }
+  installDiagnostics();
   return VERSION;
 })();
 ]==]

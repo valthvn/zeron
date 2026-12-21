@@ -46,10 +46,83 @@ local ACTIONS = {
 	select = true,
 	check = true,
 	uncheck = true,
+	drag = true,
 	press = true,
 	submit = true,
 	scroll = true,
 }
+
+local ACTION_KEEP = 40
+local timelines: { [string]: { { [string]: any } } } = {}
+local action_seq = 0
+
+local function iso_now(): string
+	return os.date("!%Y-%m-%dT%H:%M:%SZ", os.time()) or ""
+end
+
+local function action_start(tab_id: string, action: string): { [string]: any }
+	action_seq += 1
+	local entry: { [string]: any } = {
+		id = `a{action_seq}`,
+		action = action,
+		status = "running",
+		started_at = iso_now(),
+		started_ms = ui.now(),
+	}
+	local list = timelines[tab_id]
+	if not list then
+		list = {}
+		timelines[tab_id] = list
+	end
+	table.insert(list, entry)
+	if #list > ACTION_KEEP then
+		table.remove(list, 1)
+	end
+	return entry
+end
+
+local function action_finish(entry: { [string]: any }?, err: any?)
+	if not entry then
+		return
+	end
+	local started = entry.started_ms
+	entry.started_ms = nil
+	entry.completed_at = iso_now()
+	if type(started) == "number" then
+		entry.duration_ms = math.max(0, math.floor(ui.now() - started))
+	end
+	entry.status = if err then "failed" else "succeeded"
+	entry.error = if err then string.sub(tostring(err), 1, 300) else nil
+end
+
+local function timeline_for(tab_id: string): { { [string]: any } }
+	local out: { { [string]: any } } = {}
+	for _, entry in timelines[tab_id] or {} do
+		local copy = table.clone(entry)
+		copy.started_ms = nil
+		table.insert(out, copy)
+	end
+	return out
+end
+
+local function theme_colour(name: string, fallback: string): string
+	local ok, value = pcall(function(): any
+		return ui.theme.get(name)
+	end)
+	if ok and type(value) == "string" and value ~= "" then
+		return value
+	end
+	return fallback
+end
+
+local function cursor_theme(): { primary: string, background: string }
+	local kind = ui.theme.kind()
+	local dark = kind == "dark" or kind == "high-contrast"
+	return {
+		primary = theme_colour("accent", "#2563eb"),
+		background = theme_colour("popover.bg", if dark then "#18181b" else "#ffffff"),
+	}
+end
 
 local BLOCKED_SCHEMES = {
 	javascript = true,
@@ -409,34 +482,22 @@ local function limited(value: any, depth: number?): any
 	return out
 end
 
-local function helper_call(web: any, method: string, args: any, timeout_ms: number): (any?, string?)
-	local encoded = ui.json.encode(args or {})
-	local source = `{SCRIPT}\n;window.__zeronBrowserAgent.{method}({encoded})`
-	local value, err = eval_js(web, source, timeout_ms)
-	if err then
-		return nil, err
-	end
-	if type(value) == "table" and value.ok == false then
-		return nil, tostring(value.error or "The browser action failed.")
-	end
-	return value, nil
+local function helper_missing(err: any): boolean
+	local text = string.lower(tostring(err or ""))
+	return string.find(text, "__zeronbrowseragent", 1, true) ~= nil
+		or string.find(text, "settheme", 1, true) ~= nil
+		or string.find(text, "can't find variable", 1, true) ~= nil
+		or string.find(text, "is not defined", 1, true) ~= nil
 end
 
-local function helper_ready(web: any, method: string, args: any, timeout_ms: number): (any?, string?)
+local function helper_call(web: any, method: string, args: any, timeout_ms: number): (any?, string?)
 	local encoded = ui.json.encode(args or {})
-	local call = `window.__zeronBrowserAgent.{method}({encoded})`
+	local theme = ui.json.encode(cursor_theme())
+	local call = `window.__zeronBrowserAgent.setTheme({theme});window.__zeronBrowserAgent.{method}({encoded})`
 	local value, err = eval_js(web, call, timeout_ms)
-	if not err then
-		if type(value) == "table" and value.ok == false then
-			return nil, tostring(value.error or "The browser action failed.")
-		end
-		return value, nil
+	if err and helper_missing(err) then
+		value, err = eval_js(web, `{SCRIPT}\n;{call}`, timeout_ms)
 	end
-	local injected, inject_err = eval_js(web, `{SCRIPT}\n;window.__zeronBrowserAgent.version`, 2000)
-	if not injected or inject_err then
-		return nil, err
-	end
-	value, err = eval_js(web, call, timeout_ms)
 	if err then
 		return nil, err
 	end
@@ -499,6 +560,26 @@ local function tab_info(key: string, tab: state.Tab, active: string?): { [string
 		if type(out.url) ~= "string" or out.url == "" then
 			out.url = tab.url or ""
 		end
+		if mounted then
+			local page = helper_call(web, "meta", {}, 600)
+			if type(page) == "table" then
+				if type(page.url) == "string" and page.url ~= "" then
+					out.url = page.url
+				end
+				if type(page.title) == "string" and page.title ~= "" then
+					out.title = page.title
+				end
+				out.ready_state = page.readyState
+				out.controller = page.controller
+				out.viewport = limited(page.viewport)
+			end
+		end
+	end
+	local list = timelines[tab.id]
+	if list and #list > 0 then
+		local last = table.clone(list[#list])
+		last.started_ms = nil
+		out.last_action = limited(last)
 	end
 	return out
 end
@@ -524,20 +605,28 @@ local function open_browser(req: any, args: any): any
 		return failed(why)
 	end
 	local created = false
-	if not tab and args.new_tab ~= true then
+	local create_new = args.new_tab == true or args.reuse_existing_tab == false
+	local reveal = args.open ~= false and args.show ~= false
+	local previous_active = state.of(key).active
+	if not tab and not create_new then
 		tab = default_tab(key)
 	end
 	if not tab then
 		local id = state.open(key, "browser", { url = target_url })
 		tab = state.find(key, id)
 		created = true
+		if not reveal and previous_active then
+			state.activate(key, previous_active, false)
+		end
 	end
 	if not tab then
 		return failed("Couldn't create a browser tab in this chat.")
 	end
 
-	state.activate(key, tab.id)
-	show_panel_for(key)
+	if reveal then
+		state.activate(key, tab.id)
+		show_panel_for(key)
+	end
 	local web, page_err = controller_for(tab)
 	if not web then
 		return failed(page_err)
@@ -552,7 +641,7 @@ local function open_browser(req: any, args: any): any
 			loaded = true
 		end
 	end
-	local visible = wait_mounted(key, tab.id, 1000)
+	local visible = if reveal then wait_mounted(key, tab.id, 1000) else Browser.is_mounted(tab.id)
 	local settled = not loaded
 	if loaded and visible and args.wait ~= false then
 		settled = load_settle(web, visible, PAGE_TIMEOUT)
@@ -562,7 +651,9 @@ local function open_browser(req: any, args: any): any
 	out.created = created
 	out.settled = settled
 	if not visible then
-		out.hint = "This chat's browser panel isn't visible. Open this chat in Zeron so the page can be seen and controlled."
+		out.hint = if reveal
+			then "This chat's browser panel isn't visible. Open this chat in Zeron so the page can be seen and controlled."
+			else "Opened in the background. Call browser_snapshot, browser_act or browser_navigate to show it."
 	end
 	return success(out)
 end
@@ -626,12 +717,17 @@ local function browser_navigate(req: any, args: any): any
 		end
 		target_url = url
 	end
+	local entry = action_start(tab.id, "navigate")
+	local function finish(result: any): any
+		action_finish(entry, if result.ok then nil else result.error)
+		return result
+	end
 
 	state.activate(key, tab.id)
 	show_panel_for(key)
 	local web, page_err = controller_for(tab)
 	if not web then
-		return failed(page_err)
+		return finish(failed(page_err))
 	end
 	local visible = wait_mounted(key, tab.id, 1000)
 	local action = "load"
@@ -641,29 +737,29 @@ local function browser_navigate(req: any, args: any): any
 	elseif back then
 		action = "back"
 		if not visible then
-			return failed("Make the browser panel visible before going back.")
+			return finish(failed("Make the browser panel visible before going back."))
 		end
 		if web.can_go_back ~= true then
-			return failed("There's no previous page in this tab.")
+			return finish(failed("There's no previous page in this tab."))
 		end
 		web:back()
 	elseif forward then
 		action = "forward"
 		if not visible then
-			return failed("Make the browser panel visible before going forward.")
+			return finish(failed("Make the browser panel visible before going forward."))
 		end
 		if web.can_go_forward ~= true then
-			return failed("There's no next page in this tab.")
+			return finish(failed("There's no next page in this tab."))
 		end
 		web:forward()
 	elseif reload then
 		action = "reload"
 		if not visible then
-			return failed("Make the browser panel visible before reloading.")
+			return finish(failed("Make the browser panel visible before reloading."))
 		end
 		local current = web.url
 		if type(current) ~= "string" or current == "" or current == "about:blank" then
-			return failed("There's no page to reload in this tab.")
+			return finish(failed("There's no page to reload in this tab."))
 		end
 		web:reload()
 	elseif stop then
@@ -681,7 +777,7 @@ local function browser_navigate(req: any, args: any): any
 	if not visible then
 		out.hint = "This chat's browser panel isn't visible. Open this chat in Zeron so the page can be seen and controlled."
 	end
-	return success(out)
+	return finish(success(out))
 end
 
 local function browser_snapshot(req: any, args: any): any
@@ -718,6 +814,7 @@ local function browser_snapshot(req: any, args: any): any
 	out.tab_id = tab.id
 	out.visible = true
 	out.loading = web.loading == true
+	out.action_timeline = limited(timeline_for(tab.id))
 	if web.error ~= nil then
 		out.error = web.error
 	end
@@ -732,32 +829,63 @@ local function browser_act(req: any, args: any): any
 	local key = chat_key(chat)
 	local action = string.lower(read_string(args.action) or "")
 	if not ACTIONS[action] then
-		return failed("Unknown action. Use click, focus, hover, type, fill, clear, select, check, uncheck, press, submit or scroll.")
+		return failed("Unknown action. Use click, focus, hover, type, fill, clear, select, check, uncheck, drag, press, submit or scroll.")
 	end
 	local tab, why = require_tab(key, args)
 	if not tab then
 		return failed(why)
 	end
+	local entry = action_start(tab.id, action)
+	local function finish(result: any): any
+		action_finish(entry, if result.ok then nil else result.error)
+		return result
+	end
 	local web, page_err = controller_for(tab)
 	if not web then
-		return failed(page_err)
+		return finish(failed(page_err))
 	end
 	local visible, show_err = ensure_visible(key, tab)
 	if not visible then
-		return failed(show_err)
+		return finish(failed(show_err))
 	end
 	local sent: { [string]: any } = { action = action }
 	for _, name in {
-		"ref", "selector", "text", "value", "values", "label", "index", "key", "direction",
-		"amount", "x", "y", "delta_x", "delta_y", "modifiers", "by", "ctrl", "shift", "alt", "meta",
+		"ref", "locator", "selector", "text", "value", "values", "label", "index", "key",
+		"direction", "amount", "x", "y", "delta_x", "delta_y", "modifiers", "by", "ctrl",
+		"shift", "alt", "meta", "button", "click_count", "clickCount", "clear", "source", "target",
 	} do
 		if args[name] ~= nil then
 			sent[name] = args[name]
 		end
 	end
-	local value, err = helper_call(web, "act", sent, 6000)
+	local function phase_call(name: string): (any?, string?)
+		local phased = table.clone(sent)
+		phased.phase = name
+		return helper_call(web, "act", phased, 6000)
+	end
+	local value: any = nil
+	local err: string? = nil
+	if action == "drag" then
+		value, err = phase_call("move")
+		if value then
+			ui.sleep(160):await()
+			value, err = phase_call("down")
+		end
+		if value then
+			ui.sleep(160):await()
+			value, err = phase_call("up")
+		end
+	elseif action == "click" or action == "hover" or action == "check" or action == "uncheck" then
+		value, err = phase_call("move")
+		if value then
+			ui.sleep(160):await()
+			value, err = phase_call("commit")
+		end
+	else
+		value, err = helper_call(web, "act", sent, 6000)
+	end
 	if not value then
-		return failed(err)
+		return finish(failed(err))
 	end
 	if action == "click" or action == "submit" or action == "press" then
 		ui.sleep(60):await()
@@ -775,7 +903,7 @@ local function browser_act(req: any, args: any): any
 	end
 	out.tab_id = tab.id
 	out.visible = true
-	return success(out)
+	return finish(success(out))
 end
 
 local function browser_evaluate(req: any, args: any): any
@@ -821,6 +949,9 @@ end
 
 local function condition_label(args: any): string
 	local parts: { string } = {}
+	if args.locator ~= nil then
+		table.insert(parts, `locator {clip(args.locator, 120)}`)
+	end
 	if args.selector ~= nil then
 		table.insert(parts, `selector {clip(args.selector, 120)}`)
 	end
@@ -846,9 +977,10 @@ local function browser_wait_for(req: any, args: any): any
 		return failed("This tool needs a chat. Call it from a chat in Zeron.")
 	end
 	local key = chat_key(chat)
-	local has_condition = args.selector ~= nil or args.text ~= nil or args.url ~= nil or args.ready_state ~= nil
+	local wait_url = if args.url ~= nil then args.url else args.url_includes
+	local has_condition = args.selector ~= nil or args.locator ~= nil or args.text ~= nil or wait_url ~= nil or args.ready_state ~= nil
 	if not has_condition then
-		return failed("Wait needs selector, text, url or ready_state.")
+		return failed("Wait needs locator, selector, text, url, url_includes or ready_state.")
 	end
 	local tab, why = require_tab(key, args)
 	if not tab then
@@ -867,11 +999,16 @@ local function browser_wait_for(req: any, args: any): any
 		gone = args.gone == true,
 		case_sensitive = args.case_sensitive == true,
 	}
-	for _, name in { "selector", "text", "url", "ready_state" } do
+	for _, name in { "selector", "locator", "text", "ready_state" } do
 		if args[name] ~= nil then
 			options[name] = args[name]
 		end
 	end
+	if wait_url ~= nil then
+		options.url = wait_url
+	end
+	local wait_args = table.clone(args)
+	wait_args.url = wait_url
 	local deadline = ui.now() + timeout_ms
 	local last_err: string? = nil
 	while true do
@@ -890,7 +1027,7 @@ local function browser_wait_for(req: any, args: any): any
 			})
 		end
 		if web.loading ~= true then
-			local value, err = helper_ready(web, "check", options, 1500)
+			local value, err = helper_call(web, "check", options, 1500)
 			if value then
 				if type(value) == "table" and value.matched == true then
 					tab = state.find(key, tab.id) or tab
@@ -903,6 +1040,7 @@ local function browser_wait_for(req: any, args: any): any
 						readyState = value.readyState,
 						checks = limited(value.checks),
 						scroll = limited(value.scroll),
+						controller = value.controller,
 						visible = true,
 					})
 				end
@@ -917,7 +1055,7 @@ local function browser_wait_for(req: any, args: any): any
 	end
 	tab = state.find(key, tab.id) or tab
 	local fresh = meta(web, tab, true)
-	local label = condition_label(args)
+	local label = condition_label(wait_args)
 	local tail = if last_err then ` Last error: {last_err}.` else ""
 	return failed(`Timed out after {timeout_ms} ms waiting for {label}. Current page: {fresh.title} ({fresh.url}).{tail}`)
 end

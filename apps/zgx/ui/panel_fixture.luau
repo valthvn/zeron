@@ -236,7 +236,9 @@ local function fake_web(id: string): any
 				elseif string.find(js, "__zeronBrowserAgent.act(", 1, true) then
 					local args = agent_args(js, "__zeronBrowserAgent.act(")
 					browser_act_args:set(args)
-					agent_note(`act:{tostring(args and args.action or "")}`)
+					local action = tostring(args and args.action or "")
+					local phase = if type(args) == "table" and type(args.phase) == "string" then args.phase else nil
+					agent_note(if phase then `act:{action}:{phase}` else `act:{action}`)
 					local value = browser_act_result:peek()
 					if value == nil then
 						value = { ok = true, action = if type(args) == "table" then args.action else "click" }
@@ -261,6 +263,20 @@ local function fake_web(id: string): any
 							title = fields.title:get(),
 							readyState = "complete",
 							scroll = { x = 0, y = 0, maxX = 0, maxY = 0 },
+						}, nil)
+					end
+				elseif string.find(js, "__zeronBrowserAgent.meta(", 1, true) then
+					agent_note("meta")
+					if reply then
+						reply({
+							url = fields.url:get(),
+							title = fields.title:get(),
+							readyState = "complete",
+							loading = false,
+							viewport = { w = 900, h = 640 },
+							scroll = { x = 0, y = 0, maxX = 0, maxY = 0 },
+							controller = "agent",
+							cursor = { x = 0, y = 0, visible = true, active = false },
 						}, nil)
 					end
 				elseif reply then

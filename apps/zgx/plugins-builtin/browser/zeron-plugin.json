@@ -1,8 +1,8 @@
 {
   "id": "browser",
   "name": "Browser",
-  "version": "1.0.0",
-  "description": "Lets agents drive the built-in browser beside the chat: open pages, inspect the signed-in page, click, fill fields and wait for changes, in the same visible browser and profile the person uses.",
+  "version": "1.1.0",
+  "description": "Lets agents drive the built-in browser beside the chat with a visible moving cursor and click feedback: open pages, inspect the signed-in page, read console/network diagnostics, click, drag, fill fields and wait for changes, in the same visible browser and profile the person uses.",
   "icon": "icon.svg",
   "entry": "init.luau",
   "permissions": [
@@ -12,7 +12,7 @@
   "tools": [
     {
       "name": "browser_open",
-      "description": "Open or reuse a browser tab in the current chat's right panel, optionally navigating to a URL or search. Use this before browser_act/browser_snapshot. If the site needs a login or 2FA, ask the person to finish it in the visible panel, then call browser_snapshot.",
+      "description": "Open or reuse a browser tab in the current chat's right panel, optionally navigating to a URL or search. The visible page shows an agent cursor that glides to targets and marks clicks. Use this before browser_act/browser_snapshot. If the site needs a login or 2FA, ask the person to finish it in the visible panel, then call browser_snapshot.",
       "input": {
         "type": "object",
         "properties": {
@@ -23,6 +23,14 @@
           "new_tab": {
             "type": "boolean",
             "description": "Open a new browser tab instead of reusing an existing one."
+          },
+          "reuse_existing_tab": {
+            "type": "boolean",
+            "description": "Set false to force a new tab, like new_tab=true."
+          },
+          "open": {
+            "type": "boolean",
+            "description": "Show the tab and its panel. Defaults to true; false keeps it in the background."
           },
           "tab_id": {
             "type": "string",
@@ -87,7 +95,7 @@
     },
     {
       "name": "browser_snapshot",
-      "description": "Read a compact snapshot of the visible browser page: page metadata, visible text and accessible nodes with stable refs (e1, e2, ...). Refs stay valid until the next snapshot or navigation. Password and secret field values are redacted.",
+      "description": "Read a compact snapshot of the visible browser page: page metadata, visible text, an accessibility_tree with generation-scoped refs (such as z1-e4), nodes, recent console/network diagnostics and the action timeline. Refs die on the next snapshot or navigation. Password and secret field values are redacted.",
       "input": {
         "type": "object",
         "properties": {
@@ -112,13 +120,13 @@
     },
     {
       "name": "browser_act",
-      "description": "Act on the visible built-in browser page. Target an element by ref from the latest browser_snapshot, by CSS selector, or by visible text. Use fill to replace a field, type to append, click to press buttons/links, check/uncheck for toggles, select for native selects, press for keys, and scroll for the page. After actions that change the page, call browser_snapshot or browser_wait_for.",
+      "description": "Act on the visible built-in browser page. Target by ref from the latest browser_snapshot, aria-ref locator, CSS selector, visible text or coordinates. The agent cursor glides to click/hover/drag targets before acting and shows a click ripple. Use fill to replace a field, type to append (clear=true first replaces), click for left/right/middle and double/triple clicks, check/uncheck for toggles, select for native selects, drag between source and target, press for keys, and scroll for the page or a container. After actions that change the page, call browser_snapshot or browser_wait_for.",
       "input": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["click", "focus", "hover", "type", "fill", "clear", "select", "check", "uncheck", "press", "submit", "scroll"],
+            "enum": ["click", "focus", "hover", "type", "fill", "clear", "select", "check", "uncheck", "drag", "press", "submit", "scroll"],
             "description": "The DOM action to perform."
           },
           "tab_id": {
@@ -127,7 +135,11 @@
           },
           "ref": {
             "type": "string",
-            "description": "Element ref from the latest browser_snapshot, such as e7."
+            "description": "Element ref from the latest browser_snapshot, such as z1-e7."
+          },
+          "locator": {
+            "type": "string",
+            "description": "Locator such as aria-ref=z1-e7, css=#save, text=Save, or a ref/CSS selector."
           },
           "selector": {
             "type": "string",
@@ -140,6 +152,10 @@
           "value": {
             "type": "string",
             "description": "Text to fill/type, or the option value to select."
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "For type: clear the field before typing. Defaults to false."
           },
           "values": {
             "type": "array",
@@ -163,6 +179,23 @@
             "items": { "type": "string" },
             "description": "Modifiers for press: ctrl, shift, alt or meta."
           },
+          "button": {
+            "type": "string",
+            "enum": ["left", "middle", "right"],
+            "description": "Mouse button for click. Defaults to left."
+          },
+          "click_count": {
+            "type": "integer",
+            "description": "Click count for click: 1, 2 or 3. Defaults to 1."
+          },
+          "source": {
+            "type": "string",
+            "description": "Drag source: ref, aria-ref=..., CSS selector or visible text."
+          },
+          "target": {
+            "type": "string",
+            "description": "Drag destination: ref, aria-ref=..., CSS selector or visible text."
+          },
           "direction": {
             "type": "string",
             "enum": ["up", "down", "top", "bottom", "left", "right"],
@@ -174,11 +207,11 @@
           },
           "x": {
             "type": "number",
-            "description": "Absolute horizontal page scroll position."
+            "description": "Viewport x coordinate for click/hover, or absolute horizontal scroll position for scroll. Use with y."
           },
           "y": {
             "type": "number",
-            "description": "Absolute vertical page scroll position."
+            "description": "Viewport y coordinate for click/hover, or absolute vertical scroll position for scroll. Use with x."
           },
           "delta_x": {
             "type": "number",
@@ -212,13 +245,17 @@
     },
     {
       "name": "browser_wait_for",
-      "description": "Wait until a selector appears or disappears, visible text appears or disappears, the URL contains a value, or the document reaches a ready state. Polls the real visible page and returns when matched or when the timeout expires.",
+      "description": "Wait until a locator or selector appears or disappears, visible text appears or disappears, the URL contains a value, or the document reaches a ready state. Polls the real visible page and returns when matched or when the timeout expires.",
       "input": {
         "type": "object",
         "properties": {
           "tab_id": {
             "type": "string",
             "description": "Optional browser tab id. Defaults to the chat's active browser tab."
+          },
+          "locator": {
+            "type": "string",
+            "description": "Locator to wait for, such as aria-ref=z1-e4 or css=#ready."
           },
           "selector": {
             "type": "string",
@@ -231,6 +268,10 @@
           "url": {
             "type": "string",
             "description": "Substring the current URL should contain."
+          },
+          "url_includes": {
+            "type": "string",
+            "description": "Alias for url."
           },
           "ready_state": {
             "type": "string",

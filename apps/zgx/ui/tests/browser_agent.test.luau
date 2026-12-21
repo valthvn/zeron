@@ -236,6 +236,54 @@ test("browser agent: wait_for polls until a page condition matches and times out
 	expect(string.find(timed_out.error, "Never appears", 1, true) ~= nil).to_be(true)
 end)
 
+test("browser agent: pointer actions glide the cursor in phases and record the action timeline", function()
+	local app = open_panel()
+	local opened = run(app, "open", { url = "example.com" })
+	local tab_id = opened.value.tab_id
+
+	app:set_state("test_browser_snapshot", {
+		url = "https://example.com/",
+		title = "Example",
+		readyState = "complete",
+		nodes = {},
+		text = "Example",
+		truncated = false,
+	})
+	local clicked = run(app, "act", {
+		tab_id = tab_id,
+		action = "click",
+		locator = "aria-ref=z1-e1",
+		button = "right",
+		click_count = 2,
+	})
+	expect(clicked.ok).to_be(true)
+	expect(string.find(agent_calls(app), "act:click:move", 1, true) ~= nil).to_be(true)
+	expect(string.find(agent_calls(app), "act:click:commit", 1, true) ~= nil).to_be(true)
+	local act_args = app:state("test_browser_act_args") or {}
+	expect(act_args.locator).to_be("aria-ref=z1-e1")
+	expect(act_args.button).to_be("right")
+	expect(act_args.click_count).to_be(2)
+	expect(act_args.phase).to_be("commit")
+
+	local snap = run(app, "snapshot", { tab_id = tab_id })
+	expect(snap.ok).to_be(true)
+	local timeline = snap.value.action_timeline or {}
+	expect(#timeline).to_be(1)
+	expect(timeline[1].action).to_be("click")
+	expect(timeline[1].status).to_be("succeeded")
+
+	local dragged = run(app, "act", {
+		tab_id = tab_id,
+		action = "drag",
+		source = "z1-e1",
+		target = "z1-e2",
+	})
+	expect(dragged.ok).to_be(true)
+	expect(string.find(agent_calls(app), "act:drag:move", 1, true) ~= nil).to_be(true)
+	expect(string.find(agent_calls(app), "act:drag:down", 1, true) ~= nil).to_be(true)
+	expect(string.find(agent_calls(app), "act:drag:up", 1, true) ~= nil).to_be(true)
+end)
+
 test("browser agent: refuses DOM control in a chat that is not visible and needs a chat for every request", function()
 	local app = open_panel()
 	local other = run(app, "open", { url = "example.com" }, "chat-2")

@@ -15,6 +15,7 @@ local Suggest = require("@app/screens/panel/browser_suggest")
 local ContextMenu = require("@ds/context_menu")
 local SCRIPT = require("@app/screens/panel/annotate_script")
 local FIND_SCRIPT = require("@app/screens/panel/find_script")
+local AGENT_SCRIPT = require("@app/screens/panel/browser_agent_script")
 local shared: any = nil
 do
 	local ok, found = pcall(function(): any
@@ -309,6 +310,7 @@ local function page_for(id: string, profile: string): any
 			messages = true,
 			new_windows = true,
 			inspectable = data.inspectable:peek(),
+			scripts = { { source = AGENT_SCRIPT, main_frame_only = true } },
 		})
 		webs[id] = web
 	end
