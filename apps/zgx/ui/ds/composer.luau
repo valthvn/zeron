@@ -27,7 +27,6 @@ local Layout = require("@self/composer_layout")
 local ComposerMotion = require("@self/composer_motion")
 local EditorMenu = require("@self/editor_menu")
 local ComposerAtoms = require("@self/composer_atoms")
-local SmoothCaret = require("@self/smooth_caret")
 
 type ViewGeometry = {
 	height: number, header_height: number, tray_inset: number,
@@ -1091,12 +1090,6 @@ return ui.component(function(props: Props): Node
 			else nil
 		return ComposerMotion.editor_width(g, dest, live) or "100%"
 	end)
-	local caret = SmoothCaret.use {
-		field = field,
-		value = value,
-		width = editor_width,
-		height = editor_height,
-	}
 	local view_geometry = ui.computed(function(): ViewGeometry
 		local g = frame_geometry:get()
 		local clip_h = ComposerMotion.clip_height(g, transition.destination:get())
@@ -1810,12 +1803,6 @@ return ui.component(function(props: Props): Node
 			top = presented(function(g) return g.text.top end),
 			h = presented(function(g) return g.text.height end),
 			overflow = "hidden",
-			on_resize = function()
-				caret.refresh()
-			end,
-			on_wheel = function()
-				caret.refresh()
-			end,
 			ui.textarea(EditorMenu.on({
 				ref = field,
 				value = value,
@@ -1892,9 +1879,6 @@ return ui.component(function(props: Props): Node
 				h = function(): number
 					return editor_height:get()
 				end,
-				on_resize = function()
-					caret.refresh()
-				end,
 				px = 0,
 				py = 0,
 				border = 0,
@@ -1905,31 +1889,25 @@ return ui.component(function(props: Props): Node
 				text_size = "$zeron.composer.text",
 				line_height = "$zeron.composer.line",
 				color = "$text.primary",
-				caret_color = caret.native_color,
+				caret_color = "$zeron.composer.caret",
 				caret_width = ui.theme.get("zeron.composer.caret_width"),
 				highlight = mentions.highlight,
 				active_descendant = m.descendant,
 				on_caret = if spoken
 					then function(line, column, anchor, focus)
 						m.on_caret(line, column, anchor, focus)
-						caret.on_caret(anchor, focus)
 						spoken.on_caret()
 					end
-					else function(line, column, anchor, focus)
-						m.on_caret(line, column, anchor, focus)
-						caret.on_caret(anchor, focus)
-					end,
+					else m.on_caret,
 				on_change = if spoken then spoken.on_change else nil,
 				on_focus = function()
 					m.on_focus(true)
-					caret.on_focus(true)
 					if spoken and spoken.on_focus then
 						spoken.on_focus()
 					end
 				end,
 				on_blur = function()
 					m.on_focus(false)
-					caret.on_focus(false)
 					if spoken and spoken.on_blur then
 						spoken.on_blur()
 					end
@@ -1987,10 +1965,6 @@ return ui.component(function(props: Props): Node
 						local el = field:peek()
 						if el then
 							el:blur()
-							-- `el:blur()` from this key handler does not deliver
-							-- `on_blur` to the same listener again, so hide the
-							-- smooth caret here.
-							caret.on_focus(false)
 							return true
 						end
 						return false
@@ -2029,7 +2003,6 @@ return ui.component(function(props: Props): Node
 					return false
 				end,
 			}, { takes_paste = props.on_paste_image ~= nil or props.on_files ~= nil })),
-			caret.overlay,
 		},
 		ui.div {
 			absolute = true,

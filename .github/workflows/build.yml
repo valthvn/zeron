@@ -60,7 +60,6 @@ jobs:
           cd apps/zgx
           ~/zgx-cli/bin/zgx test ui "voice"
           ~/zgx-cli/bin/zgx test ui "dictation"
-          ~/zgx-cli/bin/zgx test ui "smooth typing"
 
       - name: Compiler zeron et zeron-engine (release)
         run: |

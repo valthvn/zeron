@@ -1406,12 +1406,6 @@
           "label": "扫描线",
           "description": "添加明显的水平显示扫描线纹理。"
         }
-      },
-      "smooth_typing": {
-        "label": "流畅输入",
-        "description": "输入时光标会平滑滑到新位置，而不是直接跳动。",
-        "reduced": "开启“减弱动态效果”时暂停。",
-        "terms": "光标 输入 流畅 动画 平滑 caret cursor typing smooth animation"
       }
     },
     "notifications": {
